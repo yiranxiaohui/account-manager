@@ -46,6 +46,19 @@ def takeover(monkeypatch):
     manager.stop()
 
 
+@pytest.mark.parametrize("page_timeout", [False, True])
+def test_account_start_reports_stages_in_execution_order(takeover, page_timeout):
+    stages = []
+    if page_timeout:
+        takeover.page.goto.side_effect = PlaywrightTimeoutError("timeout")
+    takeover.manager.start(email="a@example.com", session_key="sk-test", on_stage=stages.append)
+
+    expected = ["display", "stream", "network", "browser", "session", "page"]
+    if page_timeout:
+        expected.append("page_unavailable")
+    assert stages == expected + ["window"]
+
+
 @pytest.mark.parametrize("mode", ["account", "manual"])
 @pytest.mark.parametrize("error_type,message", [
     (PlaywrightTimeoutError, "Page.goto: Timeout 45000ms exceeded."),

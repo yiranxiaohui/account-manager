@@ -1,3 +1,5 @@
+import json
+
 from fastapi.testclient import TestClient
 from account_manager.anymail import AnyMailAccessError, ChildKey
 from account_manager.session_check import SessionProbe
@@ -137,6 +139,32 @@ def test_takeover_start_stop_status_flow(tmp_path, monkeypatch):
     assert c.post("/api/takeover/start", json={"email": "a@x.com"}).status_code == 409
     assert c.post("/api/takeover/stop").status_code == 200
     assert c.get("/api/takeover").json()["running"] is False
+
+
+def test_streamed_start_reports_progress_and_terminal_result(tmp_path, monkeypatch):
+    save_config(tmp_path / "config.yaml", {"panel_password": "pw"})
+    email = "a@x.com"
+    _seed_account(tmp_path, email)
+    app = _client(tmp_path, monkeypatch)
+    c = TestClient(app)
+    _login(c)
+    ready = {"email": email, "started_at": "2026-07-30T00:00:00Z"}
+
+    def start(*, on_stage, **kwargs):
+        on_stage("display")
+        if fail:
+            raise RuntimeError("internal diagnostics")
+        return ready
+
+    monkeypatch.setattr(app.state.cr.takeover, "start", start)
+    for fail in (False, True):
+        response = c.post("/api/takeover/start", json={"email": email},
+                          headers={"Accept": "application/x-ndjson"})
+        assert response.status_code == 200
+        assert response.headers["content-type"] == "application/x-ndjson"
+        assert [json.loads(line) for line in response.iter_lines()] == [
+            {"stage": "display"}, {"error": 500} if fail else {"ready": ready},
+        ]
 
 
 def test_takeover_relogin_uses_account_mail_key_and_updates_session(tmp_path, monkeypatch):

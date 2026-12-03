@@ -58,6 +58,36 @@ async function uploadOAuth(path, upload, params = {}, settings) {
   }).then(j);
 }
 
+async function takeoverStart(email, onStage) {
+  const response = await fetch("/api/takeover/start", {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/x-ndjson" },
+    body: JSON.stringify({ email }),
+  });
+  if (!response.ok || !response.headers.get("content-type")?.includes("application/x-ndjson")) {
+    return j(response);
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let pending = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) throw new Error("接管进度连接已中断");
+      const lines = (pending + decoder.decode(value, { stream: true })).split("\n");
+      pending = lines.pop();
+      for (const line of lines) {
+        const event = JSON.parse(line);
+        if (event.error) throw Object.assign(new Error("接管启动失败"), { status: event.error });
+        if (event.ready) return event.ready;
+        onStage?.(event.stage);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 export const api = {
   login: (password) =>
     fetch("/api/login", {
@@ -235,12 +265,7 @@ export const api = {
   xuiCleanup: () =>
     fetch("/api/xui/cleanup", { method: "POST" }).then(j),
 
-  takeoverStart: (email) =>
-    fetch("/api/takeover/start", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ email }),
-    }).then(j),
+  takeoverStart,
 
   takeoverManual: (body) =>
     fetch("/api/takeover/manual", {

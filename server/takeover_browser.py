@@ -230,7 +230,7 @@ def _prefill_login_email(page, email: str) -> None:
 
 
 def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = ":100",
-                          login_email: str = ""):
+                          login_email: str = "", on_stage=None):
     """开一个 claude.ai 的 Chromium（挂在指定 X display 上），返回带 .close() 的句柄。
 
     有 session_key 时注入 Cookie 打开已登录首页；为空时是「手动登录」模式：
@@ -239,6 +239,8 @@ def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = "
     浏览器对代理的连接池上限低于中继槽位：用户逐个打开新站点时，由浏览器关掉
     已访问站点的空闲长连接，而不是让新连接在中继里排队到超时。
     """
+    report = on_stage or (lambda stage: None)
+    report("network")
     max_upstream = takeover_max_upstream()
     proxy_options, relay, timezone = build_proxy_options(
         proxy or None, max_upstream=max_upstream,
@@ -251,6 +253,7 @@ def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = "
             f"浏览器连接池至少 {pool_limits[0]} 条，空闲长连接仍可能占满中继槽位。"
         )
     try:
+        report("browser")
         session = launch_chromium(
             headless=False,
             proxy=proxy_options,
@@ -274,6 +277,7 @@ def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = "
                 if login_email:
                     _prefill_login_email(page, login_email)
             return _BrowserHandle(session, relay, page)
+        report("session")
         context.add_cookies([{
             "name": "sessionKey",
             "value": session_key,
@@ -282,8 +286,11 @@ def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = "
             "secure": True,
             "httpOnly": True,
         }])
+        report("page")
         if _open_takeover_page(page, "https://claude.ai"):
             log("接管浏览器已注入 sessionKey 并打开 claude.ai（页面在接管画面中继续加载）。")
+        else:
+            report("page_unavailable")
     except Exception as exc:
         session.close()
         if relay is not None:

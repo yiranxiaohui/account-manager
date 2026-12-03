@@ -200,7 +200,8 @@ class TakeoverManager:
             }
 
     def start(self, *, email, session_key, proxy="", idle_timeout_s=900,
-              mode="account", login_email="") -> dict:
+              mode="account", login_email="", on_stage=None) -> dict:
+        report = on_stage or (lambda stage: None)
         with self._lock:
             if self._active:
                 raise TakeoverBusy("已有接管会话，请先结束")
@@ -210,11 +211,13 @@ class TakeoverManager:
             try:
                 # 先起虚拟屏，再让 Selkies 挂上去推流。上次异常退出（如容器重启）
                 # 可能留下 :100 的 socket 文件，先清掉，免得「等屏就绪」被旧文件骗过。
+                report("display")
                 self._clear_display(self.display)
                 self._xvfb = self.launcher.spawn(xvfb_argv(self.display))
                 self._wait_display(self.display)
                 # Selkies 的运行时 socket（输入、剪贴板等）放在会话私有的临时目录，
                 # 结束时整个删掉。
+                report("stream")
                 self._runtime_dir = tempfile.mkdtemp(prefix="account-manager-selkies-")
                 env = dict(os.environ)
                 env.update(DISPLAY=self.display, XDG_RUNTIME_DIR=self._runtime_dir)
@@ -233,9 +236,11 @@ class TakeoverManager:
                     proxy=proxy,
                     display=self.display,
                     login_email=login_email,
+                    **({"on_stage": on_stage} if on_stage else {}),
                 ).result()
                 # 桌面没有窗口管理器：由它把浏览器窗口持续铺满虚拟屏，
                 # 否则固定 1280x900 的窗口在宽屏右侧留黑、在矮视窗底部被裁掉。
+                report("window")
                 self._window_fitter = self._window_fitter_fn(self.display)
             except Exception as exc:  # noqa: BLE001
                 console.log(f"启动接管会话失败：{exc}")

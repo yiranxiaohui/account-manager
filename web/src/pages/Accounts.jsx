@@ -41,7 +41,7 @@ import {
 import { api } from "../api.js";
 import { cn } from "@/lib/utils";
 import { maskProxyUrl, parseProxyUrl } from "@/lib/proxy";
-import { fmtDateTime, fmtDuration, relTime } from "@/lib/time";
+import { fmtDateTime, relTime } from "@/lib/time";
 import {
   matchPlanFilter,
   otherPlanCount,
@@ -75,6 +75,7 @@ import { PageHeader } from "@/components/page-header";
 import { StatCard, StatGrid } from "@/components/stat-card";
 import { Callout } from "@/components/callout";
 import { TipButton } from "@/components/tip-button";
+import { TakeoverProgress } from "@/components/takeover-progress";
 import { ExportDialog } from "@/components/export-dialog";
 import { ImportDialog } from "@/components/import-dialog";
 import { ManualLoginDialog } from "@/components/manual-login-dialog";
@@ -559,15 +560,6 @@ const OAUTH_COPY_FIELDS = [
   ["account_uuid", "账号 UUID"],
 ];
 
-function TakeoverWaitTime({ requestedAt }) {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
-  return <span role="timer">已等待 {fmtDuration(requestedAt, now)}</span>;
-}
-
 function OpenTakeoverViewer() {
   return (
     <Button size="sm" asChild>
@@ -1004,20 +996,25 @@ export default function Accounts({ attach, running, navigate }) {
     if (takeoverBusyTip) return;
     setStartingTakeoverEmail(acctEmail);
     const requestedAt = Date.now();
-    const id = toast.loading("正在启动接管浏览器", {
-      description: (
-        <>
-          <div className="break-all">{acctEmail}</div>
-          {new Date(requestedAt).toLocaleTimeString()} 发起 · <TakeoverWaitTime requestedAt={requestedAt} />
-        </>
-      ),
+    let stage = "request";
+    let pageUnavailable = false;
+    const progress = (outcome) => ({
+      classNames: { content: "min-w-0 flex-1" },
+      description: <TakeoverProgress email={acctEmail} requestedAt={requestedAt} stage={stage}
+        pageUnavailable={pageUnavailable} outcome={outcome} finishedAt={outcome ? Date.now() : null} />,
     });
+    const title = "正在启动接管浏览器";
+    const id = toast.loading(title, progress());
     try {
-      const info = await api.takeoverStart(acctEmail);
+      const info = await api.takeoverStart(acctEmail, (next) => {
+        if (next === "page_unavailable") pageUnavailable = true;
+        else stage = next;
+        toast.loading(title, { id, ...progress() });
+      });
       setTakeover({ ...info, running: true, mode: "account" });
       toast.success("接管浏览器已就绪", {
         id,
-        description: `${acctEmail} · 耗时 ${fmtDuration(requestedAt, Date.now())}`,
+        ...progress("ready"),
         action: <OpenTakeoverViewer />,
       });
     } catch (e) {
@@ -1036,7 +1033,7 @@ export default function Accounts({ attach, running, navigate }) {
       }[e.status] || (e.status ? `启动接管失败（${e.status}）` : "连接中断，未能确认接管状态");
       toast.error(message, {
         id,
-        description: `${acctEmail} · 已等待 ${fmtDuration(requestedAt, Date.now())}`,
+        ...progress("error"),
       });
     } finally {
       setStartingTakeoverEmail("");

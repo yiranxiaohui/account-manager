@@ -4,12 +4,13 @@ from __future__ import annotations
 from dataclasses import replace
 
 import asyncio
+import json
 import secrets
 import httpx
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from sse_starlette.sse import EventSourceResponse
 
@@ -35,6 +36,33 @@ from server.android import AndroidBusy, AndroidError
 from server.android_sdk import InstallError as AndroidInstallError
 
 WEB_DIST = Path(__file__).resolve().parent.parent / "web" / "dist"
+
+
+async def _takeover_start_events(start):
+    # 每次请求独立收取事件，读取进度不需要等待接管管理器的启动锁。
+    loop = asyncio.get_running_loop()
+    events = asyncio.Queue()
+
+    def send(event):
+        loop.call_soon_threadsafe(events.put_nowait, event)
+
+    def launch():
+        try:
+            info = start(on_stage=lambda stage: send({"stage": stage}))
+        except HTTPException as exc:
+            send({"error": exc.status_code})
+        else:
+            send({"ready": info})
+
+    task = asyncio.create_task(asyncio.to_thread(launch))
+    try:
+        while True:
+            event = await events.get()
+            yield json.dumps(event) + "\n"
+            if "stage" not in event:
+                break
+    finally:
+        await asyncio.shield(task)
 
 
 def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
@@ -674,21 +702,23 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
             raise HTTPException(status_code=404, detail="账号不存在")
         if not row.get("session_key"):
             raise HTTPException(status_code=400, detail="该账号无 sessionKey")
-        try:
-            info = await asyncio.to_thread(
-                state.takeover.start,
-                email=email,
-                session_key=row["session_key"],
-                proxy=row.get("proxy") or "",
-                idle_timeout_s=cfg.takeover_idle_timeout_min * 60,
-            )
-        except TakeoverBusy:
-            raise HTTPException(status_code=409, detail="已有接管会话，请先结束")
-        except HTTPException:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(status_code=500, detail=f"启动接管失败：{exc}")
-        return info
+        def start(**kwargs):
+            try:
+                return state.takeover.start(
+                    email=email, session_key=row["session_key"], proxy=row.get("proxy") or "",
+                    idle_timeout_s=cfg.takeover_idle_timeout_min * 60, **kwargs,
+                )
+            except TakeoverBusy:
+                raise HTTPException(status_code=409, detail="已有接管会话，请先结束")
+            except HTTPException:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                raise HTTPException(status_code=500, detail=f"启动接管失败：{exc}")
+
+        if "application/x-ndjson" in request.headers.get("accept", ""):
+            return StreamingResponse(_takeover_start_events(start), media_type="application/x-ndjson",
+                                     headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+        return await asyncio.to_thread(start)
 
     @app.post("/api/takeover/manual")
     async def takeover_manual(request: Request, _=Depends(require_auth)):
