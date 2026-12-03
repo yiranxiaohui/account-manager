@@ -41,7 +41,7 @@ import {
 import { api } from "../api.js";
 import { cn } from "@/lib/utils";
 import { maskProxyUrl, parseProxyUrl } from "@/lib/proxy";
-import { relTime } from "@/lib/time";
+import { fmtDateTime, fmtDuration, relTime } from "@/lib/time";
 import {
   matchPlanFilter,
   otherPlanCount,
@@ -559,6 +559,25 @@ const OAUTH_COPY_FIELDS = [
   ["account_uuid", "账号 UUID"],
 ];
 
+function TakeoverWaitTime({ requestedAt }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  return <span role="timer">已等待 {fmtDuration(requestedAt, now)}</span>;
+}
+
+function OpenTakeoverViewer() {
+  return (
+    <Button size="sm" asChild>
+      <a href="/takeover.html" target="_blank" rel="noopener noreferrer">
+        <ExternalLink /> 打开画面
+      </a>
+    </Button>
+  );
+}
+
 export default function Accounts({ attach, running, navigate }) {
   const [accounts, setAccounts] = useState([]);
   const [loaded, setLoaded] = useState(false);
@@ -569,6 +588,10 @@ export default function Accounts({ attach, running, navigate }) {
   const [batchUsageOrg, setBatchUsageOrg] = useState(null); // {done, total, ok, failed}
   const orgPicker = useOrgPicker();
   const [takeover, setTakeover] = useState({ running: false, email: null });
+  const [startingTakeoverEmail, setStartingTakeoverEmail] = useState("");
+  const takeoverBusyTip = startingTakeoverEmail
+    ? "接管浏览器正在启动"
+    : takeover.running && "已有接管会话，请先结束";
   const android = useAndroid();
   const [androidInstallOpen, setAndroidInstallOpen] = useState(false);
   const [relogging, setRelogging] = useState(false);
@@ -978,19 +1001,45 @@ export default function Accounts({ attach, running, navigate }) {
   }
 
   const startTakeover = async (acctEmail) => {
+    if (takeoverBusyTip) return;
+    setStartingTakeoverEmail(acctEmail);
+    const requestedAt = Date.now();
+    const id = toast.loading("正在启动接管浏览器", {
+      description: (
+        <>
+          <div className="break-all">{acctEmail}</div>
+          {new Date(requestedAt).toLocaleTimeString()} 发起 · <TakeoverWaitTime requestedAt={requestedAt} />
+        </>
+      ),
+    });
     try {
-      await api.takeoverStart(acctEmail);
-      setTakeover(await api.takeoverStatus());
+      const info = await api.takeoverStart(acctEmail);
+      setTakeover({ ...info, running: true, mode: "account" });
+      toast.success("接管浏览器已就绪", {
+        id,
+        description: `${acctEmail} · 耗时 ${fmtDuration(requestedAt, Date.now())}`,
+        action: <OpenTakeoverViewer />,
+      });
     } catch (e) {
-      toast.error(
-        e.status === 409
-          ? "已有接管会话，请先结束"
-          : e.status === 400
-            ? "该账号无 sessionKey"
-            : e.status === 403
-              ? "接管功能已禁用"
-              : `启动接管失败（${e.status || "?"}）`,
-      );
+      if (e.status === 401) {
+        toast.dismiss(id);
+        return;
+      }
+      if (e.status === 409 || !e.status) {
+        api.takeoverStatus().then(setTakeover).catch(() => {});
+      }
+      const message = {
+        400: "该账号无 sessionKey",
+        403: "接管功能已禁用",
+        404: "账号不存在",
+        409: "已有接管会话，请先结束",
+      }[e.status] || (e.status ? `启动接管失败（${e.status}）` : "连接中断，未能确认接管状态");
+      toast.error(message, {
+        id,
+        description: `${acctEmail} · 已等待 ${fmtDuration(requestedAt, Date.now())}`,
+      });
+    } finally {
+      setStartingTakeoverEmail("");
     }
   };
 
@@ -1184,8 +1233,8 @@ export default function Accounts({ attach, running, navigate }) {
             <TipButton
               variant="outline"
               onClick={() => setManualOpen(true)}
-              disabled={takeover.running}
-              tip={takeover.running ? "已有接管会话，请先结束" : null}
+              disabled={!!takeoverBusyTip}
+              tip={takeoverBusyTip}
             >
               <LogIn /> 手动登录
             </TipButton>
@@ -1229,11 +1278,7 @@ export default function Accounts({ attach, running, navigate }) {
               }
               actions={
                 <>
-                  <Button size="sm" asChild>
-                    <a href="/takeover.html" target="_blank" rel="noopener noreferrer">
-                      <ExternalLink /> 打开画面
-                    </a>
-                  </Button>
+                  <OpenTakeoverViewer />
                   <Button variant="outline" size="sm" onClick={captureNow} disabled={relogging || capturing}>
                     {capturing ? <Spinner /> : <ScanSearch />}
                     {capturing ? "提取中…" : "提取 sk"}
@@ -1250,6 +1295,7 @@ export default function Accounts({ attach, running, navigate }) {
                 </>
               }
             >
+              {takeover.started_at && <span className="block">就绪时间 {fmtDateTime(takeover.started_at)}</span>}
               {takeover.mode === "manual" && !takeover.email
                 ? "在接管画面完成登录后，会自动提取 sessionKey 并新建账号。"
                 : "接管期间每 5 秒自动提取一次 sessionKey，有变化时自动入库。"}
@@ -1446,10 +1492,11 @@ export default function Accounts({ attach, running, navigate }) {
                         >
                           {authorizing.has(a.email) ? <Spinner /> : <KeyRound />}
                         </TipButton>
-                        <TipButton variant="ghost" size="icon-sm" tip={noSk || "接管浏览器"}
-                          className="text-info hover:text-info" disabled={!!noSk}
+                        <TipButton variant="ghost" size="icon-sm" tip={noSk || takeoverBusyTip || "接管浏览器"}
+                          className="text-info hover:text-info" disabled={!!noSk || !!takeoverBusyTip}
+                          aria-busy={startingTakeoverEmail === a.email}
                           onClick={() => startTakeover(a.email)}>
-                          <MonitorPlay />
+                          {startingTakeoverEmail === a.email ? <Spinner /> : <MonitorPlay />}
                         </TipButton>
                         <TipButton
                           variant={act.active ? "secondary" : "ghost"}
