@@ -67,6 +67,9 @@ def test_takeover_browser_uses_wide_relay_and_display(monkeypatch):
         def add_cookies(self, cookies):
             seen["cookies"] = cookies
 
+        def clear_cookies(self, **kwargs):
+            seen["clear_cookies"] = kwargs
+
         def new_page(self):
             raise AssertionError("应复用持久化上下文自带的标签页")
 
@@ -97,6 +100,7 @@ def test_takeover_browser_uses_wide_relay_and_display(monkeypatch):
     # 浏览器自己的代理连接池压在中继槽位以下，空闲长连接由浏览器关闭腾槽位。
     assert seen["launch"]["proxy_pool_limits"] == (12, 6)
     assert seen["cookies"][0]["name"] == "sessionKey"
+    assert seen["clear_cookies"] == {"name": "sessionKey"}
     assert seen["url"] == "https://claude.ai"
     # 只等首个响应，不等 DOMContentLoaded：assets 经代理卡住时接管也不能失败。
     assert seen["goto"]["wait_until"] == "commit"

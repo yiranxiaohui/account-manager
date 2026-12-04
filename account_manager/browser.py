@@ -319,7 +319,7 @@ def build_proxy_options(
     return options, relay, timezone
 
 
-# Playwright 默认会带 --enable-automation：navigator.webdriver=true，Cloudflare 一眼识破。
+# Playwright 默认带 --enable-automation，会公开 navigator.webdriver；移除它不保证免于检测。
 CHROMIUM_IGNORE_DEFAULT_ARGS = ["--enable-automation"]
 CHROMIUM_WINDOW = (1280, 900)
 
@@ -373,14 +373,24 @@ def browser_proxy_pool_limits(relay_slots: int) -> tuple[int, int]:
 
 def _write_proxy_pool_prefs(profile_dir: str, limits: tuple[int, int]) -> None:
     normal, websocket = limits
-    state = {"net": {
+    path = Path(profile_dir) / "Local State"
+    state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    # 持久 profile 里还存着浏览器标识、加密信息和用户设置，只合并连接池配置。
+    state.setdefault("net", {}).update({
         "max_connections_per_proxy": normal,
         "max_connections_per_proxy_for_websocket": websocket,
         # 新版 Chromium 会给代理连接池随机追加容量，关掉以免越过中继槽位。
         "allow_socket_pool_size_randomization_for_proxies": False,
-    }}
-    with open(os.path.join(profile_dir, "Local State"), "w", encoding="utf-8") as f:
-        json.dump(state, f)
+    })
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=profile_dir,
+                                     prefix=".local-state-", delete=False) as f:
+        pending = Path(f.name)
+        try:
+            json.dump(state, f)
+            f.close()
+            pending.replace(path)
+        finally:
+            pending.unlink(missing_ok=True)
 
 
 class ChromiumSession:
@@ -414,12 +424,13 @@ class ChromiumSession:
 
 def launch_chromium(*, headless: bool, proxy: dict | None = None,
                     display: str | None = None, timezone: str | None = None,
-                    proxy_pool_limits: tuple[int, int] | None = None) -> ChromiumSession:
+                    proxy_pool_limits: tuple[int, int] | None = None,
+                    profile_dir: str | Path | None = None) -> ChromiumSession:
     """启动 Playwright 自带的 Chromium（channel=chromium：完整版，而非 headless shell）。
 
     proxy_pool_limits 为 (普通, WebSocket) 每代理连接上限：Chromium 只从 profile 的
-    Local State 读取它，所以此时改用临时 profile 上的持久化上下文，会话的
-    context 属性就是这个唯一上下文。
+    Local State 读取它，所以此时使用持久化上下文。传入 profile_dir 时保留资料；
+    未传时创建临时 profile，关闭或启动失败时清理。
     """
     env = dict(os.environ)
     # Linux 上 Chromium 的界面/Intl 语言取自环境变量，--lang 管不到。
@@ -431,7 +442,7 @@ def launch_chromium(*, headless: bool, proxy: dict | None = None,
         # 用进程级 TZ 而不是 CDP 时区模拟：与系统时区行为完全一致，不留模拟痕迹。
         env["TZ"] = timezone
     playwright = sync_playwright().start()
-    profile_dir = None
+    temporary_profile = None
     try:
         options: dict = {
             "channel": "chromium",
@@ -442,22 +453,29 @@ def launch_chromium(*, headless: bool, proxy: dict | None = None,
         }
         if proxy is not None:
             options["proxy"] = proxy
-        if proxy_pool_limits is None:
+        if proxy_pool_limits is None and profile_dir is None:
             return ChromiumSession(playwright, playwright.chromium.launch(**options))
-        profile_dir = tempfile.mkdtemp(prefix="account-manager-chromium-")
-        _write_proxy_pool_prefs(profile_dir, proxy_pool_limits)
+        if profile_dir is None:
+            temporary_profile = tempfile.mkdtemp(prefix="account-manager-chromium-")
+            profile_dir = temporary_profile
+        else:
+            profile_dir = Path(profile_dir)
+            profile_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+            profile_dir.chmod(0o700)
+        if proxy_pool_limits is not None:
+            _write_proxy_pool_prefs(str(profile_dir), proxy_pool_limits)
         context = playwright.chromium.launch_persistent_context(
-            profile_dir, **options, **CONTEXT_OPTIONS,
+            str(profile_dir), **options, **CONTEXT_OPTIONS,
         )
     except Exception:
         try:
             playwright.stop()
         finally:
-            if profile_dir:
-                shutil.rmtree(profile_dir, ignore_errors=True)
+            if temporary_profile:
+                shutil.rmtree(temporary_profile, ignore_errors=True)
         raise
     return ChromiumSession(
-        playwright, context.browser, context=context, profile_dir=profile_dir,
+        playwright, context.browser, context=context, profile_dir=temporary_profile,
     )
 
 

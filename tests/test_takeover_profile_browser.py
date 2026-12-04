@@ -1,0 +1,165 @@
+"""真实 Chromium：资料重开后连续、账号隔离、首次网页读取的屏幕尺寸正常。"""
+from __future__ import annotations
+
+import json
+import select
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+from playwright.sync_api import sync_playwright
+
+from account_manager import browser
+from server.takeover import xvfb_argv
+from server.takeover_display import initialize_display
+from server.window_fit import WindowFitter, XVFB_MAX
+
+
+def test_pool_preferences_preserve_existing_browser_state(tmp_path):
+    path = tmp_path / "Local State"
+    path.write_text(json.dumps({"os_crypt": {"encrypted_key": "test-only"},
+                                "net": {"unrelated": True}, "profile": {"last_used": "Default"}}))
+    browser._write_proxy_pool_prefs(str(tmp_path), (12, 6))
+    result = json.loads(path.read_text())
+    assert result["os_crypt"] == {"encrypted_key": "test-only"}
+    assert result["profile"] == {"last_used": "Default"}
+    assert result["net"]["unrelated"] is True
+    assert result["net"]["max_connections_per_proxy"] == 12
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_launch_failure_preserves_existing_profile(tmp_path, monkeypatch):
+    state = tmp_path / "Local State"
+    state.write_text('{"profile":{"last_used":"Default"}}')
+    marker = tmp_path / "existing-storage"
+    marker.write_text("keep")
+    driver = Mock()
+    driver.chromium.launch_persistent_context.side_effect = RuntimeError("launch failed")
+    monkeypatch.setattr(browser, "sync_playwright", lambda: Mock(start=lambda: driver))
+    with pytest.raises(RuntimeError, match="launch failed"):
+        browser.launch_chromium(headless=False, profile_dir=tmp_path, proxy_pool_limits=(12, 6))
+    assert marker.read_text() == "keep"
+    assert json.loads(state.read_text())["profile"] == {"last_used": "Default"}
+    driver.stop.assert_called_once()
+
+
+def test_invalid_browser_state_is_not_overwritten(tmp_path):
+    path = tmp_path / "Local State"
+    path.write_text('{"unfinished":')
+    with pytest.raises(json.JSONDecodeError):
+        browser._write_proxy_pool_prefs(str(tmp_path), (12, 6))
+    assert path.read_text() == '{"unfinished":'
+
+
+@pytest.fixture
+def desktop():
+    if not shutil.which("Xvfb"):
+        pytest.skip("需要 Xvfb")
+    with sync_playwright() as p:
+        if not Path(p.chromium.executable_path).is_file():
+            pytest.skip("需要 Playwright Chromium")
+    argv = xvfb_argv(":0")
+    # 由 X server 分配空闲显示号，不干扰用户已有会话或其它并行测试。
+    proc = subprocess.Popen([argv[0], "-displayfd", "1", *argv[2:]],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        assert select.select([proc.stdout], [], [], 10)[0], "Xvfb 未启动"
+        number = proc.stdout.readline().decode().strip()
+        assert number.isdigit()
+        display = f":{number}"
+        initialize_display(display)
+        yield display
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+def open_local_page(profile, desktop):
+    session = browser.launch_chromium(
+        headless=False, display=desktop, profile_dir=profile, proxy_pool_limits=(12, 6),
+        # 页面请求全部本地拦截，后台请求也只能到关闭的本地代理。
+        proxy={"server": "socks5://127.0.0.1:9"},
+    )
+    try:
+        session.context.route("**/*", lambda route: route.fulfill(
+            content_type="text/html", body="<!doctype html><title>Offline profile test</title>",
+        ))
+        page = session.context.pages[0]
+        page.goto("https://profile.test/")
+        return session, page
+    except Exception:
+        session.close()
+        raise
+
+
+def test_browser_storage_survives_restart_without_crossing_profiles(tmp_path, desktop):
+    first, page = open_local_page(tmp_path / "a", desktop)
+    try:
+        first.context.add_cookies([{
+            "name": "remember", "value": "account-a", "domain": "profile.test",
+            "path": "/", "secure": True, "httpOnly": True, "expires": time.time() + 86400,
+        }])
+        page.evaluate("localStorage.setItem('device-id', 'stable-a')")
+        page.evaluate("""() => new Promise((resolve, reject) => {
+          const r = indexedDB.open('account-state', 1);
+          r.onupgradeneeded = () => r.result.createObjectStore('state');
+          r.onerror = () => reject(r.error);
+          r.onsuccess = () => {
+            const t = r.result.transaction('state', 'readwrite');
+            t.objectStore('state').put('persisted-a', 'value');
+            t.oncomplete = () => { r.result.close(); resolve(); };
+            t.onerror = () => reject(t.error);
+          };
+        })""")
+    finally:
+        first.close()
+
+    second, page = open_local_page(tmp_path / "a", desktop)
+    try:
+        assert page.evaluate("localStorage.getItem('device-id')") == "stable-a"
+        assert any(c["name"] == "remember" and c["value"] == "account-a"
+                   for c in second.context.cookies())
+        assert page.evaluate("""() => new Promise((resolve, reject) => {
+          const r = indexedDB.open('account-state', 1);
+          r.onsuccess = () => {
+            const q = r.result.transaction('state').objectStore('state').get('value');
+            q.onsuccess = () => { r.result.close(); resolve(q.result); };
+            q.onerror = () => reject(q.error);
+          };
+          r.onerror = () => reject(r.error);
+        })""") == "persisted-a"
+    finally:
+        second.close()
+    third, page = open_local_page(tmp_path / "b", desktop)
+    try:
+        assert page.evaluate("localStorage.getItem('device-id')") is None
+        assert not third.context.cookies()
+    finally:
+        third.close()
+    assert (tmp_path / "a").stat().st_mode & 0o777 == 0o700
+
+
+def test_first_page_has_normal_screen_and_can_resize_later(tmp_path, desktop):
+    from Xlib import display
+    from Xlib.ext import randr
+
+    session, page = open_local_page(tmp_path / "profile", desktop)
+    fitter = WindowFitter(desktop, interval=0.05).start()
+    try:
+        assert page.evaluate("[screen.width, screen.height]") == [1280, 900]
+        assert page.evaluate("[outerWidth, outerHeight]") == [1280, 900]
+        conn = display.Display(desktop)
+        try:
+            limits = randr.get_screen_size_range(conn.screen().root)
+            assert (limits.max_width, limits.max_height) == XVFB_MAX
+        finally:
+            conn.close()
+        initialize_display(desktop, (1920, 1080))
+        page.wait_for_function("screen.width === 1920 && screen.height === 1080 && "
+                               "outerWidth === 1920 && outerHeight === 1080", timeout=5000)
+    finally:
+        fitter.stop()
+        session.close()

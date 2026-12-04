@@ -230,7 +230,7 @@ def _prefill_login_email(page, email: str) -> None:
 
 
 def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = ":100",
-                          login_email: str = "", on_stage=None):
+                          login_email: str = "", profile_dir=None, on_stage=None):
     """开一个 claude.ai 的 Chromium（挂在指定 X display 上），返回带 .close() 的句柄。
 
     有 session_key 时注入 Cookie 打开已登录首页；为空时是「手动登录」模式：
@@ -260,6 +260,7 @@ def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = "
             display=display,  # 挂到接管专用的 :100 虚拟屏（Selkies 推流）
             timezone=timezone,
             proxy_pool_limits=pool_limits,
+            profile_dir=profile_dir,
         )
     except Exception as exc:
         if relay is not None:
@@ -278,6 +279,8 @@ def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = "
                     _prefill_login_email(page, login_email)
             return _BrowserHandle(session, relay, page)
         report("session")
+        # 数据库里的 sk 是本次接管指定的凭证，清掉 profile 里其它路径的同名旧值。
+        context.clear_cookies(name="sessionKey")
         context.add_cookies([{
             "name": "sessionKey",
             "value": session_key,

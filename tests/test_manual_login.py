@@ -65,6 +65,7 @@ def _manager(browsers):
         wait_display_fn=lambda display: None,
         wait_web_fn=lambda host, port: None,
         clear_display_fn=lambda display: None,
+        initialize_display_fn=lambda display: None,
         window_fitter_fn=lambda display: FakeFitter(),
     )
 
@@ -114,7 +115,7 @@ def env(tmp_path, monkeypatch):
     })
     browsers = []
     from server import deps
-    monkeypatch.setattr(deps, "TakeoverManager", lambda now_fn: _manager(browsers))
+    monkeypatch.setattr(deps, "TakeoverManager", lambda **kwargs: _manager(browsers))
     probes = []
     result = {"value": ("alive", "有效", "real@x.com")}
 

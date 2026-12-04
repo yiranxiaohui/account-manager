@@ -51,7 +51,9 @@ class AppState:
         else:
             self.secret = secrets.token_hex(32)
             secret_path.write_text(self.secret, encoding="utf-8")
-        self.takeover = TakeoverManager(now_fn=now_fn)
+        self.takeover = TakeoverManager(
+            now_fn=now_fn, profiles_dir=self.data_dir / "browser-profiles",
+        )
         self.android = AndroidManager(self.data_dir, now_fn=now_fn)
 
     def config(self) -> Config:

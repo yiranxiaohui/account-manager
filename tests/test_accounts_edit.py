@@ -214,6 +214,55 @@ def test_delete_account(tmp_path):
     assert c.request("DELETE", "/api/accounts/a@x.com").status_code == 404
 
 
+def test_browser_profile_moves_with_email_and_is_deleted_with_account(tmp_path):
+    app, c = _client(tmp_path)
+    manager = app.state.cr.takeover
+    old = manager.profile_path("a@x.com")
+    old.mkdir(parents=True)
+    (old / "retained-state").write_text("account-a")
+    assert c.patch("/api/accounts/a@x.com", json={"email": "new@x.com"}).status_code == 200
+    new = manager.profile_path("new@x.com")
+    assert not old.exists()
+    assert (new / "retained-state").read_text() == "account-a"
+    assert c.delete("/api/accounts/new@x.com").status_code == 200
+    assert not new.exists()
+
+
+def test_browser_profile_conflict_rolls_back_email_rename(tmp_path):
+    app, c = _client(tmp_path)
+    manager = app.state.cr.takeover
+    for email in ("a@x.com", "new@x.com"):
+        path = manager.profile_path(email)
+        path.mkdir(parents=True)
+        (path / "retained-state").write_text(email)
+    assert c.patch("/api/accounts/a@x.com", json={"email": "new@x.com"}).status_code == 409
+    assert db.get_account(app.state.cr.conn, "a@x.com") is not None
+    assert db.get_account(app.state.cr.conn, "new@x.com") is None
+    for email in ("a@x.com", "new@x.com"):
+        assert (manager.profile_path(email) / "retained-state").read_text() == email
+
+
+def test_batch_delete_preserves_active_takeover_and_other_profiles(tmp_path):
+    app, c = _client(tmp_path)
+    manager = app.state.cr.takeover
+    path = manager.profile_path("a@x.com")
+    path.mkdir(parents=True)
+    (path / "retained-state").write_text("account-a")
+    manager._active, manager._email = True, "a@x.com"
+    try:
+        assert c.delete("/api/accounts/a@x.com").status_code == 409
+        assert c.post("/api/accounts/batch-delete", json={"emails": ["a@x.com"]}).status_code == 409
+        assert db.get_account(app.state.cr.conn, "a@x.com") is not None
+        assert path.exists()
+    finally:
+        manager._active, manager._email = False, None
+    other = manager.profile_path("b@x.com")
+    other.mkdir()
+    assert c.post("/api/accounts/batch-delete", json={"emails": ["a@x.com"]}).json()["deleted"] == 1
+    assert not path.exists()
+    assert other.exists()
+
+
 def test_edit_requires_auth(tmp_path):
     app = _app(tmp_path)
     _seed(app)

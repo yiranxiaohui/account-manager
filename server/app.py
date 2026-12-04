@@ -490,6 +490,9 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
         if not emails:
             raise HTTPException(status_code=400, detail="未选择任何账号")
         _guard_android_running(emails)
+        _guard_takeover_running(emails)
+        for email in emails:
+            state.takeover.delete_profile(email)
         deleted = db.delete_accounts(state.conn, emails)
         for email in emails:
             _drop_android_env(email)
@@ -527,11 +530,17 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
         if new_email != email:
             if state.takeover.status().get("email") == email:
                 raise HTTPException(status_code=409, detail="该账号正在接管，请先结束接管再改邮箱")
+            _guard_takeover_running([email, new_email])
             _guard_android_running([email])
             try:
                 db.rename_account(state.conn, email, new_email)
             except db.AccountExists:
                 raise HTTPException(status_code=409, detail="该邮箱的账号已存在") from None
+            try:
+                state.takeover.rename_profile(email, new_email)
+            except (TakeoverBusy, OSError):
+                db.rename_account(state.conn, new_email, email)
+                raise HTTPException(status_code=409, detail="浏览器资料暂时无法迁移，邮箱未修改") from None
             try:
                 state.android.rename_env(email, new_email)
             except (AndroidBusy, AndroidInstallError, OSError) as exc:
@@ -556,10 +565,20 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
     @app.delete("/api/accounts/{email}")
     def account_delete(email: str, _=Depends(require_auth)):
         _guard_android_running([email])
+        _guard_takeover_running([email])
+        if db.get_account(state.conn, email) is None:
+            raise HTTPException(status_code=404, detail="账号不存在")
+        state.takeover.delete_profile(email)
         if not db.delete_account(state.conn, email):
             raise HTTPException(status_code=404, detail="账号不存在")
         _drop_android_env(email)
         return {"ok": True}
+
+    def _guard_takeover_running(emails) -> None:
+        try:
+            state.takeover.check_profiles_idle(emails)
+        except TakeoverBusy as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
 
     def _guard_android_running(emails) -> None:
         running = state.android.running_email()

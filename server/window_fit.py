@@ -20,8 +20,8 @@ from dataclasses import dataclass
 from account_manager import console
 
 POLL_INTERVAL = 0.3
-# Xvfb 启动时的 -screen 尺寸（见 takeover.py）。Selkies 客户端连上之前根窗口就是
-# 这个上限值；此时铺满会开出一个 8192x4096 的巨型窗口，白吃内存，跳过等客户端。
+# Xvfb 的 -screen 上限（见 takeover.py）。接管现在会在开浏览器前缩到正常尺寸；
+# 其它调用方（如 Android）可能仍从上限启动，此时跳过，避免开出巨型窗口。
 XVFB_MAX = (8192, 4096)
 # 单窗口尺寸上限：超大屏也够用，防止异常尺寸把渲染内存撑爆。
 MAX_FIT = (3840, 2160)

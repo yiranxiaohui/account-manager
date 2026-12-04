@@ -67,6 +67,7 @@ def _mgr(**kw):
         wait_display_fn=kw.pop("wait_display_fn", lambda display: None),
         wait_web_fn=kw.pop("wait_web_fn", lambda host, port: None),
         clear_display_fn=kw.pop("clear_display_fn", lambda display: None),
+        initialize_display_fn=kw.pop("initialize_display_fn", lambda display: None),
         **kw,
     )
 
@@ -143,10 +144,87 @@ def test_start_clears_stale_display_before_xvfb():
 
     m = _mgr(launcher=RecordingLauncher(),
              clear_display_fn=lambda display: events.append(f"clear:{display}"),
-             wait_display_fn=lambda display: events.append(f"wait:{display}"))
+             wait_display_fn=lambda display: events.append(f"wait:{display}"),
+             initialize_display_fn=lambda display: events.append(f"size:{display}"))
     m.start(email="a@x.com", session_key="sk", idle_timeout_s=999)
     m.stop()
-    assert events[:4] == ["clear::100", "spawn:Xvfb", "wait::100", "spawn:selkies"]
+    assert events[:5] == ["clear::100", "spawn:Xvfb", "wait::100", "size::100", "spawn:selkies"]
+
+
+def test_display_initialization_failure_never_opens_browser():
+    def fail(display):
+        raise RuntimeError("cannot size display")
+
+    calls = []
+    m = _mgr(initialize_display_fn=fail, browser_fn=lambda **kw: calls.append(kw))
+    with pytest.raises(TakeoverError, match="cannot size display"):
+        m.start(email="a@x.com", session_key="sk")
+    assert calls == []
+    assert m.launcher.spawned[0].terminated
+
+
+def test_account_profiles_reused_isolated_and_manual_login_temporary(tmp_path):
+    calls = []
+
+    def launch(**kwargs):
+        calls.append(kwargs)
+        path = kwargs.get("profile_dir")
+        if path:
+            path.mkdir(exist_ok=True)
+            (path / "stored-cookie").write_text("retained")
+        return FakeBrowser()
+
+    m = _mgr(profiles_dir=tmp_path / "profiles", browser_fn=launch)
+    for email, mode in [("a@x.com", "account"), ("b@x.com", "account"),
+                        ("a@x.com", "account"), ("", "manual")]:
+        m.start(email=email, mode=mode, session_key="sk" if email else "", login_email="a@x.com")
+        m.stop()
+    a = calls[0]["profile_dir"]
+    assert a == calls[2]["profile_dir"] != calls[1]["profile_dir"]
+    assert "profile_dir" not in calls[3]
+    assert (a / "stored-cookie").read_text() == "retained"
+    assert m.profile_path(" A@X.COM ") == a
+    assert m.profile_path("../../escape").parent == tmp_path / "profiles"
+
+
+@pytest.mark.parametrize("captured", [False, True])
+def test_changed_account_discards_original_profile_after_browser_closes(tmp_path, captured):
+    events = []
+
+    class Browser(FakeBrowser):
+        def session_key(self):
+            return "sk-b"
+
+        def close(self):
+            assert profile.exists()
+            events.append("closed")
+            super().close()
+
+    m = _mgr(profiles_dir=tmp_path, browser_fn=lambda **kw: Browser())
+    profile = m.profile_path("a@x.com")
+    profile.mkdir()
+    m.start(email="a@x.com", session_key="sk-a")
+    if captured:
+        m.mark_saved(email="b@x.com", session_key="sk-b")
+    with pytest.raises(TakeoverBusy):
+        m.delete_profile("a@x.com")
+    m.stop()
+    assert events == ["closed"]
+    assert not profile.exists()
+    assert not m.profile_path("b@x.com").exists()
+
+
+def test_unclean_switched_profile_is_not_reused(tmp_path):
+    from server.takeover import PROFILE_DISCARD_MARKER
+
+    m = _mgr(profiles_dir=tmp_path)
+    profile = m.profile_path("a@x.com")
+    profile.mkdir()
+    (profile / PROFILE_DISCARD_MARKER).touch()
+    (profile / "other-account-state").write_text("discard")
+    m.start(email="a@x.com", session_key="sk-a")
+    m.stop()
+    assert not (profile / "other-account-state").exists()
 
 
 def test_teardown_stops_selkies_before_xvfb():

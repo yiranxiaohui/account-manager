@@ -13,19 +13,22 @@ H.264 视频流经 WebSocket 推给网页客户端。Selkies 按网页窗口实�
 from __future__ import annotations
 
 import os
+import hashlib
 import shutil
 import subprocess
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from account_manager import console
 
 # Selkies 装在镜像的独立 venv 里（见 Dockerfile），可用该变量指定可执行文件。
 SELKIES_BIN_ENV = "ACCOUNT_MANAGER_SELKIES_BIN"
 # 与 server/window_fit.py 的 XVFB_MAX 保持一致：这是屏幕可调整的上限，
-# 客户端连上后 Selkies 会经 RandR 把屏幕调到网页窗口的实际尺寸。
+# 启动后先经 RandR 缩到正常桌面，再启动浏览器；客户端仍可扩大到此上限。
 XVFB_SCREEN = "8192x4096x24"
+PROFILE_DISCARD_MARKER = ".discard-profile"
 # Selkies 启动要加载 Python 依赖和编码器，慢机器上需要多等一会儿。
 SELKIES_READY_TIMEOUT_S = 30.0
 
@@ -130,7 +133,8 @@ def _terminate(proc) -> None:
 class TakeoverManager:
     def __init__(self, *, now_fn, launcher=None, browser_fn=None,
                  wait_display_fn=None, wait_web_fn=None, window_fitter_fn=None,
-                 clear_display_fn=None, display=":100", web_port=14500):
+                 clear_display_fn=None, initialize_display_fn=None,
+                 profiles_dir=None, display=":100", web_port=14500):
         self.now_fn = now_fn
         self.launcher = launcher or ProcessLauncher()
         self._browser_fn = browser_fn
@@ -156,6 +160,13 @@ class TakeoverManager:
         else:
             from server.takeover_browser import clear_stale_x_display
             self._clear_display = clear_stale_x_display
+        if initialize_display_fn is None:
+            from server.takeover_display import initialize_display
+            initialize_display_fn = initialize_display
+        self._initialize_display = initialize_display_fn
+        self.profiles_dir = Path(profiles_dir) if profiles_dir is not None else None
+        self._profile_email = None
+        self._profile_dir = None
         self.display = display
         self.web_port = web_port
         self._lock = threading.RLock()
@@ -215,6 +226,7 @@ class TakeoverManager:
                 self._clear_display(self.display)
                 self._xvfb = self.launcher.spawn(xvfb_argv(self.display))
                 self._wait_display(self.display)
+                self._initialize_display(self.display)
                 # Selkies 的运行时 socket（输入、剪贴板等）放在会话私有的临时目录，
                 # 结束时整个删掉。
                 report("stream")
@@ -230,12 +242,21 @@ class TakeoverManager:
                 self._browser_executor = ThreadPoolExecutor(
                     max_workers=1, thread_name_prefix="takeover-browser",
                 )
+                # 手动登录始终使用空白临时资料，不能复用用户填写但尚未验证的邮箱。
+                self._profile_dir = self.profile_path(email) if mode == "account" and email else None
+                self._profile_email = email if self._profile_dir is not None else None
+                if self._profile_dir is not None:
+                    self.profiles_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+                    self.profiles_dir.chmod(0o700)
+                    if (self._profile_dir / PROFILE_DISCARD_MARKER).exists():
+                        shutil.rmtree(self._profile_dir)
                 self._browser = self._browser_executor.submit(
                     self._browser_fn,
                     session_key=session_key,
                     proxy=proxy,
                     display=self.display,
                     login_email=login_email,
+                    **({"profile_dir": self._profile_dir} if self._profile_dir is not None else {}),
                     **({"on_stage": on_stage} if on_stage else {}),
                 ).result()
                 # 桌面没有窗口管理器：由它把浏览器窗口持续铺满虚拟屏，
@@ -314,8 +335,42 @@ class TakeoverManager:
         with self._lock:
             if not self._active:
                 return
+            if self._profile_email and email.strip().lower() != self._profile_email.strip().lower():
+                # 在 A 的接管中登录 B 后，不能把 B 的站点状态留给下次 A 接管。
+                # 标记落盘，异常退出后也不会再次复用混合了两个账号的资料。
+                (self._profile_dir / PROFILE_DISCARD_MARKER).touch(mode=0o600)
             self._email = email
             self._saved_key = session_key
+
+    def profile_path(self, email: str) -> Path | None:
+        if self.profiles_dir is None:
+            return None
+        key = hashlib.sha256(email.strip().lower().encode("utf-8")).hexdigest()
+        return self.profiles_dir / key
+
+    def check_profiles_idle(self, emails) -> None:
+        with self._lock:
+            targets = {email.strip().lower() for email in emails}
+            owners = {email.strip().lower() for email in (self._email, self._profile_email) if email}
+            if self._active and targets & owners:
+                raise TakeoverBusy("该账号正在接管，请先结束接管")
+
+    def delete_profile(self, email: str) -> None:
+        with self._lock:
+            self.check_profiles_idle([email])
+            path = self.profile_path(email)
+            if path is not None and path.exists():
+                shutil.rmtree(path)
+
+    def rename_profile(self, old_email: str, new_email: str) -> None:
+        with self._lock:
+            self.check_profiles_idle([old_email, new_email])
+            old, new = self.profile_path(old_email), self.profile_path(new_email)
+            if old is None or old == new or not old.exists():
+                return
+            if new.exists():
+                raise FileExistsError("目标邮箱已有浏览器资料，不能覆盖")
+            old.rename(new)
 
     def mark_rejected(self, session_key: str) -> None:
         """记下检测为失效的 sk，轮询时不再重复检测同一个值。"""
@@ -360,6 +415,16 @@ class TakeoverManager:
                 console.log(f"停止接管窗口自适应失败：{exc}")
         browser = self._browser
         browser_executor = self._browser_executor
+        if self._active and self._profile_dir is not None and browser_executor is not None:
+            reader = getattr(browser, "session_key", None)
+            if callable(reader):
+                try:
+                    current_key = browser_executor.submit(reader).result()
+                    if current_key and current_key != self._saved_key:
+                        # 关窗前切了账号但面板尚未完成取 sk，也不能保留未知归属的资料。
+                        (self._profile_dir / PROFILE_DISCARD_MARKER).touch(mode=0o600)
+                except Exception as exc:  # noqa: BLE001
+                    console.log(f"结束接管时无法核对浏览器会话：{type(exc).__name__}")
         self._browser = None
         self._browser_executor = None
         if browser is not None:
@@ -372,6 +437,13 @@ class TakeoverManager:
                 console.log(f"关闭接管浏览器失败：{exc}")
         if browser_executor is not None:
             browser_executor.shutdown(wait=True, cancel_futures=True)
+        if self._profile_dir is not None and (self._profile_dir / PROFILE_DISCARD_MARKER).exists():
+            try:
+                shutil.rmtree(self._profile_dir)
+            except OSError as exc:
+                console.log(f"清理已切换账号的浏览器资料失败，下次启动会重试：{exc}")
+        self._profile_dir = None
+        self._profile_email = None
         # 先停推流再关屏，免得 Selkies 在屏幕消失后报一串采集错误。
         if self._selkies is not None:
             _terminate(self._selkies)
