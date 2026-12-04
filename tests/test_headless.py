@@ -128,7 +128,7 @@ def test_chromium_args_hide_automation_and_protect_proxy():
     args = browser.chromium_args(display=":150", proxied=True)
     assert "--disable-blink-features=AutomationControlled" in args
     assert "--ozone-platform=x11" in args, "挂 Xvfb 时必须强制 X11，不能跑到宿主 Wayland 桌面"
-    assert "--force-webrtc-ip-handling-policy=disable_non_proxied_udp" in args, (
+    assert "--webrtc-ip-handling-policy=disable_non_proxied_udp" in args, (
         "走代理时 WebRTC UDP 会泄漏服务器真实 IP"
     )
     assert "--enable-automation" in browser.CHROMIUM_IGNORE_DEFAULT_ARGS, (
@@ -139,7 +139,7 @@ def test_chromium_args_hide_automation_and_protect_proxy():
 def test_chromium_args_without_display_or_proxy():
     args = browser.chromium_args(display=None, proxied=False)
     assert "--ozone-platform=x11" not in args
-    assert not any(a.startswith("--force-webrtc-ip-handling-policy") for a in args)
+    assert not any(a.startswith("--webrtc-ip-handling-policy") for a in args)
 
 
 def test_launch_chromium_passes_env_and_proxy(monkeypatch):

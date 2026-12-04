@@ -344,7 +344,8 @@ def chromium_args(*, display: str | None, proxied: bool) -> list[str]:
         args += ["--ozone-platform=x11", "--force-device-scale-factor=1"]
     if proxied:
         # WebRTC 的 UDP 不走代理，会把服务器真实 IP 暴露给页面脚本。
-        args.append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
+        # Chrome 使用不带 force- 的开关；带 force- 的旧参数会被静默忽略。
+        args.append("--webrtc-ip-handling-policy=disable_non_proxied_udp")
     return args
 
 

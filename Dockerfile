@@ -49,7 +49,11 @@ RUN uv sync --frozen --no-dev --no-install-project
 # Playwright 自带的 Chromium（完整版，不装 headless shell：注册与接管都以有头模式
 # 挂在 Xvfb 上）。版本由 uv.lock 锁定的 playwright 决定，放在拷源码之前以复用缓存。
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+# Playwright 的通用依赖会额外装入文泉驿；镜像使用上面的 Unifont 作中文回退。
+# 删除具体字体包，不修改 Canvas / 字体枚举，也不影响 Noto Color Emoji。
 RUN uv run --no-sync playwright install --with-deps --no-shell chromium && \
+    apt-get purge -y fonts-wqy-zenhei && \
+    fc-cache -f && \
     rm -rf /var/lib/apt/lists/*
 COPY account_manager/ ./account_manager/
 COPY server/ ./server/

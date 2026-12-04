@@ -407,6 +407,15 @@ uv run main.py --login-timeout 0
 **浏览器引擎是 Playwright 自带的 Chromium（`channel="chromium"`）。** 注册与接管都用它；
 启动时去掉了 `--enable-automation`（否则 `navigator.webdriver=true`）和 Blink 自动化特征，
 配了代理时浏览器时区按代理出口 IP 对齐，并禁止 WebRTC 走代理以外的 UDP（防真实 IP 泄漏）。
+WebRTC 使用 Chromium 的 `--webrtc-ip-handling-policy=disable_non_proxied_udp`；
+旧的 `--force-webrtc-ip-handling-policy` 会被当前版本忽略。真实浏览器回归测试使用
+本地 STUN 验证注册、手动接管与已有账号资料三种路径，代理不可用时也不得回退到直连 UDP。
+更新后需结束旧接管并重新打开浏览器，已运行的进程不会自动获得新参数。
+
+镜像使用 Unifont 保留中文显示，不安装 Playwright 默认带入的文泉驿字体。
+字体、Linux UA 或 Emoji 样式本身不证明存在 IP 泄漏；第三方检测站的加权分数
+也不是 Claude 的官方风控结论。此修复不修改 UA、Canvas、WebGL 或 Emoji 输出。
+
 headless 档位按平台自动选，不用手动改代码：
 
 | 平台 | 档位 | 说明 |
