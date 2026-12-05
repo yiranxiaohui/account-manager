@@ -1,4 +1,4 @@
-"""接管会话的真实副作用实现：等 X socket 就绪、开注入 Cookie 的 Chromium。
+"""接管会话的真实副作用实现：等 X socket 就绪、启动 Chrome 并同步登录 Cookie。
 
 与 server/takeover.py 分开，好让 TakeoverManager 单测完全不碰浏览器 / 文件系统。
 """
@@ -229,11 +229,35 @@ def _prefill_login_email(page, email: str) -> None:
         log(f"预填登录邮箱失败（{exc}），请在接管画面手动输入。")
 
 
+def _sync_session_key(context, session_key: str) -> None:
+    """复用一致的登录 Cookie；只清理 Claude 的冲突值，并在缺少根路径凭据时补入。"""
+    cookies = [
+        cookie for cookie in context.cookies()
+        if cookie["name"] == "sessionKey" and cookie["domain"].lstrip(".") == "claude.ai"
+    ]
+    for cookie in cookies:
+        if cookie["value"] != session_key:
+            context.clear_cookies(
+                name="sessionKey", domain=cookie["domain"], path=cookie["path"],
+            )
+    # 不重写已有的一致值，保留网站设置的有效期、SameSite 等属性。
+    # 只有 /api 等路径的 Cookie 无法用于首页登录，仍需补入根路径凭据。
+    if not any(cookie["path"] == "/" and cookie["value"] == session_key for cookie in cookies):
+        context.add_cookies([{
+            "name": "sessionKey",
+            "value": session_key,
+            "domain": ".claude.ai",
+            "path": "/",
+            "secure": True,
+            "httpOnly": True,
+        }])
+
+
 def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = ":100",
                           login_email: str = "", profile_dir=None, on_stage=None):
     """开一个 claude.ai 的 Google Chrome（挂在指定 X display 上），返回带 .close() 的句柄。
 
-    有 session_key 时注入 Cookie 打开已登录首页；为空时是「手动登录」模式：
+    有 session_key 时按需同步 Cookie 打开已登录首页；为空时是「手动登录」模式：
     直接打开登录页（可选预填邮箱），由用户在接管画面里完成登录。
 
     浏览器对代理的连接池上限低于中继槽位：用户逐个打开新站点时，由浏览器关掉
@@ -279,24 +303,15 @@ def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = "
                     _prefill_login_email(page, login_email)
             return _BrowserHandle(session, relay, page)
         report("session")
-        # 数据库里的 sk 是本次接管指定的凭证，清掉 profile 里其它路径的同名旧值。
-        context.clear_cookies(name="sessionKey")
-        context.add_cookies([{
-            "name": "sessionKey",
-            "value": session_key,
-            "domain": ".claude.ai",
-            "path": "/",
-            "secure": True,
-            "httpOnly": True,
-        }])
+        _sync_session_key(context, session_key)
         report("page")
         if _open_takeover_page(page, "https://claude.ai"):
-            log("接管浏览器已注入 sessionKey 并打开 claude.ai（页面在接管画面中继续加载）。")
+            log("接管浏览器已同步登录会话并打开 claude.ai（页面在接管画面中继续加载）。")
         else:
             report("page_unavailable")
     except Exception as exc:
         session.close()
         if relay is not None:
             relay.stop()
-        raise RuntimeError(f"注入 sessionKey / 打开 claude.ai 失败（{exc}）。") from exc
+        raise RuntimeError(f"同步 sessionKey / 打开 claude.ai 失败（{exc}）。") from exc
     return _BrowserHandle(session, relay, page)

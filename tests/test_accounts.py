@@ -12,7 +12,8 @@ class _Ctx:
     def __init__(self, cookies):
         self._cookies = cookies
 
-    def cookies(self):
+    def cookies(self, urls=None):
+        self.cookie_urls = urls
         return self._cookies
 
 
@@ -33,6 +34,7 @@ def test_extract_session_key_prefers_exact_name():
         ]
     )
     assert browser.extract_session_key(page) == "sk-ant-sid01-abc"
+    assert page.context.cookie_urls == "https://claude.ai/"
 
 
 def test_extract_session_key_missing():

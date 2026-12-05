@@ -1593,7 +1593,8 @@ def extract_session_key(page: Page) -> str | None:
     except Exception:
         return None
     try:
-        cookies = context.cookies()
+        # 持久 profile 可能包含其它网站的同名 Cookie，只读取 Claude 首页会发送的凭据。
+        cookies = context.cookies("https://claude.ai/")
     except Exception as exc:
         log(f"读取 cookies 失败（{exc}）。")
         return None

@@ -15,6 +15,7 @@ def takeover(monkeypatch):
     session = Mock()
     context = session.context
     context.pages = []
+    context.cookies.return_value = []
     page = context.new_page.return_value
     page.context = context
     context.browser = session.browser
@@ -82,6 +83,7 @@ def test_navigation_failure_keeps_takeover_running(takeover, mode, error_type, m
     if mode == "account":
         assert takeover.context.add_cookies.call_args.args[0][0]["value"] == "sk-test"
     else:
+        takeover.context.cookies.assert_not_called()
         takeover.context.add_cookies.assert_not_called()
 
     takeover.manager.stop()
@@ -91,10 +93,12 @@ def test_navigation_failure_keeps_takeover_running(takeover, mode, error_type, m
     assert takeover.launcher.spawn.return_value.terminate.call_count == 2
 
 
-@pytest.mark.parametrize("failure", ["cookies", "page_closed", "browser_disconnected"])
+@pytest.mark.parametrize("failure", ["read_cookies", "cookies", "page_closed", "browser_disconnected"])
 def test_unusable_browser_still_fails_and_cleans_up(takeover, failure):
     error = PlaywrightError("browser setup failed")
-    if failure == "cookies":
+    if failure == "read_cookies":
+        takeover.context.cookies.side_effect = error
+    elif failure == "cookies":
         takeover.context.add_cookies.side_effect = error
     else:
         takeover.page.goto.side_effect = error
@@ -119,3 +123,55 @@ def test_manual_login_prefills_email_after_successful_navigation(takeover):
     )
     assert takeover.manager.status()["running"] is True
     takeover.prefill.assert_called_once_with(takeover.page, "a@example.com")
+
+
+@pytest.mark.parametrize("domain", [".claude.ai", "claude.ai"])
+def test_matching_account_cookie_is_not_rewritten(takeover, domain):
+    takeover.context.cookies.return_value = [{
+        "name": "sessionKey", "value": "sk-test", "domain": domain, "path": "/",
+        "expires": 2_000_000_000, "secure": True, "httpOnly": True, "sameSite": "Strict",
+    }]
+
+    takeover.manager.start(email="a@example.com", session_key="sk-test")
+
+    takeover.context.clear_cookies.assert_not_called()
+    takeover.context.add_cookies.assert_not_called()
+    takeover.page.goto.assert_called_once()
+
+
+@pytest.mark.parametrize("existing", [
+    [],
+    [{"name": "sessionKey", "value": "sk-old", "domain": ".claude.ai", "path": "/"}],
+    [{"name": "sessionKey", "value": "sk-test", "domain": ".claude.ai", "path": "/api"}],
+    [{"name": "sessionKey", "value": "sk-test", "domain": "other.test", "path": "/"}],
+])
+def test_missing_root_credential_is_injected_before_navigation(takeover, existing):
+    takeover.context.cookies.return_value = existing
+
+    def check_login_cookie(*args, **kwargs):
+        cookie = takeover.context.add_cookies.call_args.args[0][0]
+        assert cookie["value"] == "sk-test"
+        assert cookie["domain"] == ".claude.ai" and cookie["path"] == "/"
+        assert cookie["secure"] and cookie["httpOnly"]
+
+    takeover.page.goto.side_effect = check_login_cookie
+    takeover.manager.start(email="a@example.com", session_key="sk-test")
+    takeover.context.add_cookies.assert_called_once()
+
+
+def test_only_conflicting_claude_login_cookies_are_removed(takeover):
+    takeover.context.cookies.return_value = [
+        {"name": "sessionKey", "value": "sk-test", "domain": ".claude.ai", "path": "/"},
+        {"name": "sessionKey", "value": "sk-old", "domain": "claude.ai", "path": "/"},
+        {"name": "sessionKey", "value": "sk-old", "domain": ".claude.ai", "path": "/api"},
+        {"name": "sessionKey", "value": "other", "domain": "other.test", "path": "/"},
+        {"name": "sessionKey", "value": "other", "domain": "notclaude.ai", "path": "/"},
+        {"name": "__cf_bm", "value": "keep", "domain": ".claude.ai", "path": "/"},
+    ]
+    takeover.manager.start(email="a@example.com", session_key="sk-test")
+
+    assert [call.kwargs for call in takeover.context.clear_cookies.call_args_list] == [
+        {"name": "sessionKey", "domain": "claude.ai", "path": "/"},
+        {"name": "sessionKey", "domain": ".claude.ai", "path": "/api"},
+    ]
+    takeover.context.add_cookies.assert_not_called()

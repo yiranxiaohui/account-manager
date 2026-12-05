@@ -11,6 +11,7 @@ from unittest.mock import Mock
 import pytest
 
 from account_manager import browser
+from server import takeover_browser
 from server.takeover import xvfb_argv
 from server.takeover_display import initialize_display
 from server.window_fit import WindowFitter, XVFB_MAX
@@ -135,6 +136,69 @@ def test_browser_storage_survives_restart_without_crossing_profiles(tmp_path, de
     finally:
         third.close()
     assert (tmp_path / "a").stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize("domain", [".claude.ai", "claude.ai"])
+def test_takeover_reopen_preserves_login_cookie_attributes(tmp_path, desktop, monkeypatch, domain):
+    profile = tmp_path / "profile"
+    first, page = open_local_page(profile, desktop)
+    try:
+        first.context.add_cookies([
+            {"name": "sessionKey", "value": "other-site", "domain": "profile.test", "path": "/",
+             "secure": True, "expires": time.time() + 86400},
+        ])
+        assert browser.extract_session_key(page) is None
+        first.context.add_cookies([
+            {"name": "sessionKey", "value": "sk-account", "domain": domain, "path": "/",
+             "secure": True, "httpOnly": True, "sameSite": "Strict", "expires": time.time() + 86400},
+            {"name": "sessionKey", "value": "sk-stale", "domain": ".claude.ai", "path": "/api",
+             "secure": True, "httpOnly": True, "expires": time.time() + 86400},
+            {"name": "__cf_bm", "value": "keep", "domain": ".claude.ai", "path": "/",
+             "secure": True, "expires": time.time() + 86400},
+        ])
+        expected = {
+            (c["name"], c["domain"], c["path"]): c for c in first.context.cookies()
+            if c["value"] != "sk-stale"
+        }
+        page.goto("https://claude.ai/")
+        page.evaluate("localStorage.setItem('device-id', 'existing-device')")
+    finally:
+        first.close()
+
+    sessions = []
+    requests = []
+
+    def intercept(route):
+        requests.append(route.request.all_headers())
+        route.fulfill(content_type="text/html", body="<!doctype html><title>Offline takeover</title>")
+
+    def launch(**kwargs):
+        session = browser.launch_chromium(**kwargs)
+        session.context.route("**/*", intercept)
+        sessions.append(session)
+        return session
+
+    monkeypatch.setattr(takeover_browser, "launch_chromium", launch)
+    monkeypatch.setattr(takeover_browser, "build_proxy_options", lambda *args, **kwargs: (
+        {"server": "socks5://127.0.0.1:9"}, None, None,
+    ))
+    handle = takeover_browser.open_takeover_browser(
+        session_key="sk-account", display=desktop, profile_dir=profile,
+    )
+    try:
+        context = sessions[0].context
+        assert handle.session_key() == "sk-account"
+        assert {(c["name"], c["domain"], c["path"]): c for c in context.cookies()} == expected
+        page = context.pages[0]
+        assert page.evaluate("localStorage.getItem('device-id')") == "existing-device"
+        page.goto("https://claude.ai/api/profile")
+        assert len(requests) >= 2
+        for headers in requests:
+            assert "sessionKey=sk-account" in headers["cookie"]
+            assert "sk-stale" not in headers["cookie"]
+            assert "other-site" not in headers["cookie"]
+    finally:
+        handle.close()
 
 
 def test_first_page_has_normal_screen_and_can_resize_later(tmp_path, desktop):
