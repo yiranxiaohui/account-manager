@@ -54,9 +54,12 @@ def _load_node(raw: dict) -> dict:
 
 
 def load_config(path: Path) -> Config:
-    if not Path(path).is_file():
-        return Config()
-    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    # 配置文件被单独 bind mount，保存时原地写入；读者也要等待写入完成，
+    # 否则可能把截断窗口里的空内容当成默认配置，导致 API 鉴权偶发失败。
+    with CONFIG_LOCK:
+        if not Path(path).is_file():
+            return Config()
+        raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
     panel = raw.get("panel", {}) or {}
     anymail = raw.get("anymail", {}) or {}
     reg = raw.get("register", {}) or {}

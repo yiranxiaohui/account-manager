@@ -2,6 +2,48 @@ from pathlib import Path
 from server.config_store import load_config, save_config, to_dict, REDACTED
 
 
+def test_read_during_save_keeps_authentication_settings(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError
+    import threading
+    import pytest
+
+    path = tmp_path / "config.yaml"
+    save_config(path, {"panel_password": "test-password", "api_enabled": True,
+                       "api_key": "test-api-key"})
+    original_write = Path.write_text
+    truncated = threading.Event()
+    finish_write = threading.Event()
+    reading = threading.Event()
+
+    def slow_write(target, content, *args, **kwargs):
+        if target == path:
+            original_write(target, "", *args, **kwargs)
+            truncated.set()
+            assert finish_write.wait(5), "等待测试释放配置写入超时"
+        return original_write(target, content, *args, **kwargs)
+
+    def read_config():
+        reading.set()
+        return load_config(path)
+
+    monkeypatch.setattr(Path, "write_text", slow_write)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writer = pool.submit(save_config, path, {"register_proxy": "socks5://proxy.test:1080"})
+        try:
+            assert truncated.wait(5)
+            reader = pool.submit(read_config)
+            assert reading.wait(5)
+            with pytest.raises(TimeoutError):
+                reader.result(timeout=0.1)
+        finally:
+            finish_write.set()
+        writer.result(timeout=5)
+        result = reader.result(timeout=5)
+    assert result.panel_password == "test-password"
+    assert result.api_enabled and result.api_key == "test-api-key"
+    assert result.register_proxy == "socks5://proxy.test:1080"
+
+
 def test_load_missing_returns_defaults(tmp_path):
     cfg = load_config(tmp_path / "nope.yaml")
     assert cfg.panel_port == 8790
