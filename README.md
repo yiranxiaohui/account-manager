@@ -13,7 +13,7 @@ CLI 方式（本地跑 `main.py`）：
 
 ```text
 uv sync
-uv run playwright install chromium
+uv run playwright install chrome
 ```
 
 AnyMail API Key 需要的 scope：`emails:read` + `accounts:write`（若没固定 `ANYMAIL_DOMAIN`，再加 `domains:read`），并限定账号类型为 `Domain`。
@@ -44,7 +44,7 @@ docker compose up -d
 - 已由外层反代统一终结 HTTPS 的部署，可在 `docker-compose.yml` 里设置环境变量 `PANEL_TLS=off`
   让容器回到明文 HTTP；此时必须通过外层的 `https://` 地址使用接管功能。
 
-`docker-compose.yml` 默认把 `./data`（sqlite + 运行记录）和 `./config.yaml` 挂进容器；镜像由 CI（`.github/workflows/build.yml`，跑在 self-hosted runner 上）构建推送到 `ghcr.io/yiranxiaohui/account-manager`，**部署机器只 `pull`，不在本地跑 `docker build`**。
+`docker-compose.yml` 默认把 `./data`（sqlite + 运行记录）和 `./config.yaml` 挂进容器；镜像由 GitHub Actions runner（`.github/workflows/build.yml`）构建推送到 `ghcr.io/yiranxiaohui/account-manager`，**部署机器只 `pull`，不在本地跑 `docker build`**。
 
 面板里改的设置会写回 `config.yaml`，接口和日志里 AnyMail Key 等敏感字段做了脱敏。
 
@@ -404,7 +404,10 @@ uv run main.py --login-timeout 0
 
 ## 已知的坑
 
-**浏览器引擎是 Playwright 自带的 Chromium（`channel="chromium"`）。** 注册与接管都用它；
+**注册与接管使用正式版 Google Chrome Stable（Playwright `channel="chrome"`）。**
+Docker 镜像安装 Google 官方的稳定版软件包，不再包含 Chrome for Testing；浏览器版本
+固定在发布镜像内，运行期间不会自动更新。CLI 也可直接使用系统中已安装的 Chrome Stable。
+现有账号的独立浏览器资料继续保留，手动登录仍使用临时资料。
 启动时去掉了 `--enable-automation`（否则 `navigator.webdriver=true`）和 Blink 自动化特征，
 配了代理时浏览器时区按代理出口 IP 对齐，并禁止 WebRTC 走代理以外的 UDP（防真实 IP 泄漏）。
 WebRTC 使用 Chromium 的 `--webrtc-ip-handling-policy=disable_non_proxied_udp`；
@@ -425,7 +428,7 @@ headless 档位按平台自动选，不用手动改代码：
 | Linux 无 Xvfb | `headless=True` | 兜底，能跑但指纹弱一档，更容易被 Cloudflare 拦 |
 
 前两档都比真 headless 更能扛住 Cloudflare 挑战。`virtual` 这一档**只有 Linux 能用**
-——它本质是 X11 的虚拟帧缓冲。运行前需要跑过一次 `uv run playwright install chromium`
+——它本质是 X11 的虚拟帧缓冲。运行前需要安装 Chrome Stable，或跑过一次 `uv run playwright install chrome`
 下载浏览器（Docker 镜像构建时已装好）。
 
 **虚拟显示下你看不到浏览器实时画面。** 这条只对 Linux 的 `virtual`/`headless` 档成立；

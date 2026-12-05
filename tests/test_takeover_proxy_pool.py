@@ -91,14 +91,11 @@ def relay(monkeypatch):
         server.server_close()
 
 
-def test_idle_browser_connections_do_not_starve_relay(relay):
-    try:
-        session = launch_chromium(
-            headless=True, proxy={"server": relay.local_url},
-            proxy_pool_limits=browser_proxy_pool_limits(RELAY_SLOTS),
-        )
-    except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"Chromium 不可用：{exc}")
+def test_idle_browser_connections_do_not_starve_relay(relay, installed_chrome):
+    session = launch_chromium(
+        headless=True, proxy={"server": relay.local_url},
+        proxy_pool_limits=browser_proxy_pool_limits(RELAY_SLOTS),
+    )
     try:
         page = session.context.pages[0]
         for i in range(SITES):

@@ -427,7 +427,7 @@ def launch_chromium(*, headless: bool, proxy: dict | None = None,
                     display: str | None = None, timezone: str | None = None,
                     proxy_pool_limits: tuple[int, int] | None = None,
                     profile_dir: str | Path | None = None) -> ChromiumSession:
-    """启动 Playwright 自带的 Chromium（channel=chromium：完整版，而非 headless shell）。
+    """启动安装在系统中的正式版 Google Chrome Stable（channel=chrome）。
 
     proxy_pool_limits 为 (普通, WebSocket) 每代理连接上限：Chromium 只从 profile 的
     Local State 读取它，所以此时使用持久化上下文。传入 profile_dir 时保留资料；
@@ -446,7 +446,7 @@ def launch_chromium(*, headless: bool, proxy: dict | None = None,
     temporary_profile = None
     try:
         options: dict = {
-            "channel": "chromium",
+            "channel": "chrome",
             "headless": headless,
             "args": chromium_args(display=display, proxied=proxy is not None),
             "ignore_default_args": CHROMIUM_IGNORE_DEFAULT_ARGS,
@@ -480,7 +480,7 @@ def launch_chromium(*, headless: bool, proxy: dict | None = None,
     )
 
 
-BROWSER_INSTALL_HINT = "请先运行 `uv run playwright install chromium` 下载浏览器"
+BROWSER_INSTALL_HINT = "请先安装 Google Chrome Stable，或运行 `uv run playwright install chrome`"
 
 
 @contextmanager
@@ -517,9 +517,9 @@ def browser_session(proxy: str | None = None):
         # 这句提示会把人往完全错的方向带。
         extra = "，并确认已安装 Xvfb" if headless == "virtual" else ""
         raise RuntimeError(
-            f"启动 Chromium 失败（{exc}）。{BROWSER_INSTALL_HINT}{extra}。"
+            f"启动 Google Chrome 失败（{exc}）。{BROWSER_INSTALL_HINT}{extra}。"
         ) from exc
-    log(f"已启动 Chromium（headless={headless}）")
+    log(f"已启动 Google Chrome（headless={headless}）")
     try:
         yield session.browser
     finally:

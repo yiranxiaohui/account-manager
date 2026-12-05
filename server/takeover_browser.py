@@ -231,7 +231,7 @@ def _prefill_login_email(page, email: str) -> None:
 
 def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = ":100",
                           login_email: str = "", profile_dir=None, on_stage=None):
-    """开一个 claude.ai 的 Chromium（挂在指定 X display 上），返回带 .close() 的句柄。
+    """开一个 claude.ai 的 Google Chrome（挂在指定 X display 上），返回带 .close() 的句柄。
 
     有 session_key 时注入 Cookie 打开已登录首页；为空时是「手动登录」模式：
     直接打开登录页（可选预填邮箱），由用户在接管画面里完成登录。

@@ -7,7 +7,7 @@ const steps = [
   ["display", "准备虚拟屏幕"],
   ["stream", "启动画面服务"],
   ["network", "准备浏览器网络"],
-  ["browser", "启动 Chromium"],
+  ["browser", "启动 Google Chrome"],
   ["session", "载入账号登录状态"],
   ["page", "尝试打开账号首页"],
   ["window", "适配浏览器窗口"],

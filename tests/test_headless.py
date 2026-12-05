@@ -90,7 +90,7 @@ def test_startup_log_reports_actual_mode(monkeypatch, fake_chromium):
     finally:
         console.reset_sink(token)
 
-    assert any("Chromium" in line and "headless=False" in line for line in captured), captured
+    assert any("Google Chrome" in line and "headless=False" in line for line in captured), captured
 
 
 def _boom(**kwargs):
@@ -108,7 +108,7 @@ def test_launch_failure_hint_omits_xvfb_on_windows(monkeypatch, fake_chromium):
             pass
 
     assert "Xvfb" not in str(exc.value), f"Windows 路径不该提 Xvfb：{exc.value}"
-    assert "playwright install chromium" in str(exc.value), "该提的浏览器下载还是要提"
+    assert "playwright install chrome" in str(exc.value), "该提的浏览器下载还是要提"
 
 
 def test_launch_failure_hint_keeps_xvfb_when_virtual(monkeypatch, fake_chromium):
@@ -170,7 +170,7 @@ def test_launch_chromium_passes_env_and_proxy(monkeypatch):
     )
 
     assert session.browser == "BROWSER"
-    assert seen["channel"] == "chromium"
+    assert seen["channel"] == "chrome"
     assert seen["proxy"] == {"server": "socks5://127.0.0.1:1"}
     assert seen["env"]["DISPLAY"] == ":150"
     assert seen["env"]["TZ"] == "Asia/Tokyo"
@@ -255,7 +255,7 @@ def test_launch_chromium_with_pool_limits_uses_temp_profile(monkeypatch):
     }}
     assert seen["kwargs"]["no_viewport"] is True
     assert seen["kwargs"]["proxy"] == {"server": "socks5://127.0.0.1:1"}
-    assert seen["kwargs"]["channel"] == "chromium"
+    assert seen["kwargs"]["channel"] == "chrome"
     assert session.browser == "BROWSER"
     assert isinstance(session.context, FakeContext)
     assert os.path.isdir(seen["profile"])

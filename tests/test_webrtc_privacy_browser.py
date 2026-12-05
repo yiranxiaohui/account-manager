@@ -6,22 +6,17 @@ import shutil
 import socket
 import struct
 import threading
-from pathlib import Path
 
 import pytest
-from playwright.sync_api import sync_playwright
 
 from account_manager import browser
 from account_manager.display import VirtualDisplay
 
 
 @pytest.fixture
-def rtc_display():
+def rtc_display(installed_chrome):
     if not shutil.which("Xvfb"):
         pytest.skip("需要 Xvfb")
-    with sync_playwright() as driver:
-        if not Path(driver.chromium.executable_path).is_file():
-            pytest.skip("需要 Playwright Chromium")
     display = VirtualDisplay().start()
     try:
         yield display.name

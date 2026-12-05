@@ -9,6 +9,25 @@ from account_manager import anymail
 BASE_URL = "https://mail.test"
 
 
+@pytest.fixture(scope="session")
+def installed_chrome():
+    """真实浏览器测试使用生产同款 Chrome；CI 缺失浏览器或启动失败必须报错。"""
+    import os
+    from playwright.sync_api import Error, sync_playwright
+
+    with sync_playwright() as driver:
+        try:
+            chrome = driver.chromium.launch(
+                channel="chrome", headless=True,
+                proxy={"server": "socks5://127.0.0.1:9"},
+            )
+        except Error as exc:
+            if not os.environ.get("CI") and "distribution 'chrome' is not found" in str(exc):
+                pytest.skip("需要 Google Chrome Stable：uv run playwright install chrome")
+            raise
+        chrome.close()
+
+
 @pytest.fixture(autouse=True)
 def _no_dotenv(monkeypatch):
     """禁止测试读取真实 .env。"""

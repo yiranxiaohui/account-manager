@@ -6,7 +6,7 @@ RUN bun install
 COPY web/ ./
 RUN bun run build
 
-# 2) 运行镜像（含 Python + Xvfb + Playwright Chromium）
+# 2) 运行镜像（含 Python + Xvfb + Google Chrome Stable）
 FROM python:3.13-slim
 # Chromium 自身的系统依赖由下面的 `playwright install --with-deps` 按官方清单安装；
 # 这里只装 Xvfb（注册/接管的虚拟显示）、字体和面板运行所需的服务。
@@ -46,12 +46,13 @@ WORKDIR /app
 COPY pyproject.toml uv.lock ./
 # 此时源码还没拷入，只装第三方依赖；项目本体（hatchling 构建需要 README.md/源码）留到下面装
 RUN uv sync --frozen --no-dev --no-install-project
-# Playwright 自带的 Chromium（完整版，不装 headless shell：注册与接管都以有头模式
-# 挂在 Xvfb 上）。版本由 uv.lock 锁定的 playwright 决定，放在拷源码之前以复用缓存。
-ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+# 安装 Google 官方正式版 Chrome Stable；Playwright 的 chrome 通道使用
+# /opt/google/chrome/chrome。注册与接管均以有头模式挂在 Xvfb 上。
+# 每次发布记录镜像内实际安装的版本，运行时不下载或更新浏览器。
 # Playwright 的通用依赖会额外装入文泉驿；镜像使用上面的 Unifont 作中文回退。
 # 删除具体字体包，不修改 Canvas / 字体枚举，也不影响 Noto Color Emoji。
-RUN uv run --no-sync playwright install --with-deps --no-shell chromium && \
+RUN uv run --no-sync playwright install --with-deps chrome && \
+    google-chrome --version && \
     apt-get purge -y fonts-wqy-zenhei && \
     fc-cache -f && \
     rm -rf /var/lib/apt/lists/*

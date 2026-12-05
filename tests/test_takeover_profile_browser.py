@@ -6,11 +6,9 @@ import select
 import shutil
 import subprocess
 import time
-from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from playwright.sync_api import sync_playwright
 
 from account_manager import browser
 from server.takeover import xvfb_argv
@@ -55,12 +53,9 @@ def test_invalid_browser_state_is_not_overwritten(tmp_path):
 
 
 @pytest.fixture
-def desktop():
+def desktop(installed_chrome):
     if not shutil.which("Xvfb"):
         pytest.skip("需要 Xvfb")
-    with sync_playwright() as p:
-        if not Path(p.chromium.executable_path).is_file():
-            pytest.skip("需要 Playwright Chromium")
     argv = xvfb_argv(":0")
     # 由 X server 分配空闲显示号，不干扰用户已有会话或其它并行测试。
     proc = subprocess.Popen([argv[0], "-displayfd", "1", *argv[2:]],
