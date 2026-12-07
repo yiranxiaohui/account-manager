@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import socket
+import threading
 import time
 
 from playwright.sync_api import Error as PlaywrightError
@@ -29,8 +30,16 @@ from account_manager.browser import (
     wait_login_form,
 )
 from account_manager.console import log
+from account_manager.external_auth import (
+    REMINDER_INTERVAL_S,
+    ExternalAuth,
+    detect as detect_external_auth,
+    fill_code as fill_external_auth_code,
+    wait_handoff,
+)
 from account_manager.flow import _split_login_timeout
 from account_manager.mailbox import utc_now_iso
+from account_manager.notify import send_async
 
 
 # 接管中继的并发上限可独立配置；实际容量需按上游节点验证。
@@ -133,10 +142,126 @@ def wait_tcp_port(host: str, port: int, timeout: float = 10.0,
 
 
 class _BrowserHandle:
-    def __init__(self, session, relay, page):
+    def __init__(self, session, relay, page, *, notify=None):
         self._session = session
         self._relay = relay
         self._page = page
+        # 外部验证等待时的提醒配置（地址 + 方法，外加面板链接），None 表示不发。
+        self._notify = notify or {}
+        # 下面两项只存普通值，不读页面，因此可以从别的线程访问：
+        # - 快照：最近一次看到的等待状态，面板轮询直接读它，不会阻塞在浏览器线程后面；
+        # - 待填验证码：等待循环在浏览器线程上轮询时取走并填入。
+        self._state_lock = threading.Lock()
+        self._snapshot = None
+        self._pending_code = None
+
+    # --- 外部 SSO / 多因素验证（Duo 等）------------------------------
+
+    def external_auth_state(self) -> ExternalAuth:
+        """探测当前页面状态并把快照记下来。**只能在浏览器线程上调用**。"""
+        current = detect_external_auth(self._page)
+        with self._state_lock:
+            self._snapshot = current.to_dict() if current else None
+        return current
+
+    def external_auth_snapshot(self) -> dict | None:
+        """读取最近一次快照（无页面访问，任意线程可调）。"""
+        with self._state_lock:
+            return dict(self._snapshot) if self._snapshot else None
+
+    def submit_passcode(self, code: str) -> None:
+        """排队一个待填入的验证码；由等待中的浏览器线程下一轮取走填入。
+
+        这样即使浏览器线程正阻塞在「等人工确认」的循环里，从 HTTP 线程也能把码递进去，
+        而不会因为等着同一个单线程执行器而互锁。
+        """
+        with self._state_lock:
+            self._pending_code = code
+
+    def _take_pending_code(self) -> str | None:
+        with self._state_lock:
+            code, self._pending_code = self._pending_code, None
+        return code
+
+    def _mark_passcode(self, detail: str) -> None:
+        """把上一次代填的结果写进快照，让面板如实告知用户。"""
+        with self._state_lock:
+            if self._snapshot:
+                self._snapshot = {**self._snapshot, "passcode_result": detail}
+
+    def fill_passcode(self, code: str) -> bool:
+        """把用户自己提供的验证码填进外部验证页（Passcode 模式）。
+
+        只做「代填」，不生成码：Duo 的 passcode 由账号主人自己的设备产生。
+        必须在浏览器线程上调用。
+        """
+        return fill_external_auth_code(self._page, code)
+
+    def _notify_waiting(self, current: ExternalAuth) -> None:
+        """人不在面板前面时把他叫回来。只发一条，失败不影响登录。"""
+        if not self._notify.get("url"):
+            return
+        link = self._notify.get("link") or ""
+        message = f"{current.describe()}，请在接管画面完成确认。"
+        send_async(
+            self._notify["url"],
+            title="账号登录正在等待人工验证",
+            message=message,
+            link=link,
+            method=self._notify.get("method") or "POST",
+        )
+
+    def _wait_external_auth(self) -> None:
+        """停在外部验证页时等人工完成，超时抛错。"""
+        page = self._page
+        if not detect_external_auth(page).provider:
+            return
+        # 0 / 未配置要区分：0 表示「不等待」，不能隐式变成 900 秒。
+        raw_timeout = self._notify.get("timeout_s")
+        timeout_s = 900.0 if raw_timeout is None else max(0.0, float(raw_timeout))
+        announced = {"at": 0}
+        log(f"登录被外部身份验证接管，等待人工完成（最多 {int(timeout_s)}s）。")
+
+        def on_waiting(current: ExternalAuth) -> None:
+            log(f"{current.describe()}。浏览器保持打开，页面地址：{current.url}")
+            self._notify_waiting(current)
+
+        def on_tick(waited_s: int, current: ExternalAuth) -> None:
+            # 待填的验证码由用户从面板递进来，在这里（浏览器线程）取走并填入。
+            code = self._take_pending_code()
+            if code:
+                if fill_external_auth_code(page, code):
+                    log("已填入面板提交的验证码，等待页面响应。")
+                    self._mark_passcode("已填入验证码，等待页面响应")
+                else:
+                    log("当前页面没有可填的验证码输入框，请直接在接管画面里操作。")
+                    self._mark_passcode("当前页面没有验证码输入框，请在接管画面里操作")
+            # 超时可能很长：每隔一段时间写一次日志，不打断等待。
+            if (current.kind != "passcode" and waited_s
+                    and waited_s % int(REMINDER_INTERVAL_S) == 0):
+                if announced["at"] != waited_s:
+                    announced["at"] = waited_s
+                    log(f"仍在等待 {current.label} 确认… {waited_s}s")
+
+        def on_cleared(waited_s: int) -> None:
+            log(f"外部验证已放行（等待 {waited_s}s），继续自动完成登录。")
+
+        pending = wait_handoff(
+            page,
+            timeout_s=timeout_s,
+            on_waiting=on_waiting,
+            on_tick=on_tick,
+            on_cleared=on_cleared,
+        )
+        # 等待结束（无论放行还是超时）都不该再显示「正在等确认」。
+        with self._state_lock:
+            self._snapshot = None
+            self._pending_code = None
+        if pending is not None:
+            raise RuntimeError(
+                f"等待{pending.label}确认超时（{int(timeout_s)}s）；"
+                "请在接管画面完成验证后重试。"
+            )
 
     def relogin(
         self,
@@ -198,6 +323,10 @@ class _BrowserHandle:
         else:
             raise RuntimeError("等待登录邮件超时")
 
+        # 学校/企业邮箱常把登录交给 WorkOS → IdP → Duo：拿到登录链接之后仍需人工
+        # 确认一次。这里不再干等到 sessionKey 超时，而是明确等人工放行後再继续。
+        self._wait_external_auth()
+
         # 接管只允许已有 sessionKey 的老账号启动，因此重新登录无需再跑注册
         # onboarding；新 cookie 才是是否恢复成功的最终判据。
         session_key = wait_for_session_key(page, timeout_ms=30_000)
@@ -254,7 +383,8 @@ def _sync_session_key(context, session_key: str) -> None:
 
 
 def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = ":100",
-                          login_email: str = "", profile_dir=None, on_stage=None):
+                          login_email: str = "", profile_dir=None, on_stage=None,
+                          notify: dict | None = None):
     """开一个 claude.ai 的 Google Chrome（挂在指定 X display 上），返回带 .close() 的句柄。
 
     有 session_key 时按需同步 Cookie 打开已登录首页；为空时是「手动登录」模式：
@@ -301,7 +431,7 @@ def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = "
                 log("手动登录浏览器已打开 claude.ai 登录页（页面在接管画面中继续加载）。")
                 if login_email:
                     _prefill_login_email(page, login_email)
-            return _BrowserHandle(session, relay, page)
+            return _BrowserHandle(session, relay, page, notify=notify)
         report("session")
         _sync_session_key(context, session_key)
         report("page")
@@ -314,4 +444,4 @@ def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = "
         if relay is not None:
             relay.stop()
         raise RuntimeError(f"同步 sessionKey / 打开 claude.ai 失败（{exc}）。") from exc
-    return _BrowserHandle(session, relay, page)
+    return _BrowserHandle(session, relay, page, notify=notify)

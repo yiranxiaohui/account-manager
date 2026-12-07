@@ -285,6 +285,13 @@ export const api = {
 
   takeoverStatus: () => fetch("/api/takeover").then(j),
 
+  takeoverPasscode: (code) =>
+    fetch("/api/takeover/passcode", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code }),
+    }).then(j),
+
   androidStatus: () => fetch("/api/android").then(j),
 
   androidInstall: () => fetch("/api/android/install", { method: "POST" }).then(j),

@@ -32,6 +32,9 @@ PROFILE_DISCARD_MARKER = ".discard-profile"
 # Selkies 启动要加载 Python 依赖和编码器，慢机器上需要多等一会儿。
 SELKIES_READY_TIMEOUT_S = 30.0
 
+# 面板轮询外部验证状态时，单个页面探测最多等这么久；超时就先用上一次的快照。
+EXTERNAL_AUTH_PROBE_TIMEOUT_S = 5.0
+
 
 def xvfb_argv(display: str) -> list[str]:
     """接管虚拟屏：只开本地 UNIX socket；浏览器由本进程创建，因此关闭 Xauthority 校验。"""
@@ -187,6 +190,12 @@ class TakeoverManager:
         self._timer = None
         self._timer_generation = 0
         self._idle_timeout_s = 0.0
+        # 外部 SSO / 多因素验证（Duo 等）：提醒配置 + 最近一次读到的等待状态。
+        self._notify = {}
+        self._external_auth = None
+        # 浏览器线程上正在跑长操作时，不要给它再排探测任务。
+        self._browser_inflight = 0
+        self._external_auth_probe = None
 
     def status(self) -> dict:
         with self._lock:
@@ -195,7 +204,68 @@ class TakeoverManager:
                 "email": self._email,
                 "started_at": self._started_at,
                 "mode": self._mode,
+                "external_auth": self._external_auth,
             }
+
+    def external_auth_state(self, *, refresh: bool = True) -> dict | None:
+        """当前是否停在 Duo / IdP 的验证页。面板轮询它来显示等待提示条。
+
+        浏览器线程正在跑一个长操作（如重新登录里等人工确认）时**不**提交探测任务：
+        那个单线程执行器只会在长操作结束后才跑它，既拿不到及时状态，又会让排队
+        任务越积越多。这种情况下直接返回等待循环自己写下的快照。
+        """
+        with self._lock:
+            if not self._active or self._browser is None or self._browser_executor is None:
+                self._external_auth = None
+                return None
+            snapshot = getattr(self._browser, "external_auth_snapshot", None)
+            cached = snapshot() if callable(snapshot) else None
+            if cached is not None:
+                self._external_auth = cached
+                return cached
+            probe = getattr(self._browser, "external_auth_state", None)
+            if not refresh or not callable(probe) or self._browser_inflight > 0:
+                return self._external_auth
+            # 浏览器线程正忙时探测任务只会在忙完后才跑。同一个探测不重复排队，
+            # 拿不到及时结果就先返回上一次的快照，不堆任务也不堵请求线程。
+            pending = self._external_auth_probe
+            if pending is not None and not pending.done():
+                return self._external_auth
+            try:
+                pending = self._browser_executor.submit(probe)
+            except Exception as exc:  # noqa: BLE001 — 执行器已关
+                console.log(f"读取外部验证状态失败：{type(exc).__name__}")
+                return self._external_auth
+            self._external_auth_probe = pending
+            try:
+                current = pending.result(timeout=EXTERNAL_AUTH_PROBE_TIMEOUT_S)
+            except TimeoutError:
+                # 页面正在加载等：这一轮不更新，下一轮再读。
+                return self._external_auth
+            except Exception as exc:  # noqa: BLE001 — 页面已关等情况只降级，不报错
+                console.log(f"读取外部验证状态失败：{type(exc).__name__}")
+                return self._external_auth
+            self._external_auth = current.to_dict() if current else None
+            return self._external_auth
+
+    def fill_passcode(self, *, code: str) -> bool:
+        """把用户自己手机上的验证码递给等待中的浏览器（只代填，不生成）。
+
+        不提交到浏览器线程：那个线程此刻正阻塞在「等人工确认」的循环里，提交只会互锁。
+        这里只把码放到队列里，由循环下一轮取走填入。
+        """
+        with self._lock:
+            if not self._active or self._browser is None:
+                raise TakeoverError("当前没有活动的接管会话")
+            submit = getattr(self._browser, "submit_passcode", None)
+            if not callable(submit):
+                raise TakeoverError("当前接管浏览器不支持代填验证码")
+            try:
+                submit(code)
+            except Exception as exc:  # noqa: BLE001
+                console.log(f"代填验证码失败：{exc}")
+                raise TakeoverError(f"代填验证码失败：{exc}") from exc
+            return True
 
     def capture_context(self) -> dict:
         """供面板取 sk 时使用的内部上下文（含代理，切勿原样返回给前端）。"""
@@ -211,7 +281,7 @@ class TakeoverManager:
             }
 
     def start(self, *, email, session_key, proxy="", idle_timeout_s=900,
-              mode="account", login_email="", on_stage=None) -> dict:
+              mode="account", login_email="", on_stage=None, notify=None) -> dict:
         report = on_stage or (lambda stage: None)
         with self._lock:
             if self._active:
@@ -258,6 +328,7 @@ class TakeoverManager:
                     login_email=login_email,
                     **({"profile_dir": self._profile_dir} if self._profile_dir is not None else {}),
                     **({"on_stage": on_stage} if on_stage else {}),
+                    **({"notify": notify} if notify else {}),
                 ).result()
                 # 桌面没有窗口管理器：由它把浏览器窗口持续铺满虚拟屏，
                 # 否则固定 1280x900 的窗口在宽屏右侧留黑、在矮视窗底部被裁掉。
@@ -275,6 +346,10 @@ class TakeoverManager:
             self._login_email = login_email or ""
             self._saved_key = session_key or ""
             self._rejected_keys = set()
+            self._notify = notify or {}
+            self._external_auth = None
+            self._external_auth_probe = None
+            self._browser_inflight = 0
             console.log(
                 f"接管会话已启动：{email}" if mode == "account"
                 else f"手动登录会话已启动：{login_email or '（未指定邮箱）'}"
@@ -302,20 +377,29 @@ class TakeoverManager:
             self._arm_idle_timer_locked()
 
     def relogin(self, **kwargs) -> str:
-        """在活动接管浏览器所属线程执行一次自动重新登录。"""
+        """在活动接管浏览器所属线程执行一次自动重新登录。
+
+        真正等浏览器的那段时间**不能**持着 self._lock：重新登录可能在里面等 Duo/SSO
+        确认好几分钟，持锁的话面板轮询状态、代填验证码、结束接管全都会被堵住。
+        """
         with self._lock:
             if not self._active or self._browser is None or self._browser_executor is None:
                 raise TakeoverError("当前没有活动的接管会话")
             relogin = getattr(self._browser, "relogin", None)
             if not callable(relogin):
                 raise TakeoverError("当前接管浏览器不支持重新登录")
-            try:
-                return self._browser_executor.submit(relogin, **kwargs).result()
-            except TakeoverError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                console.log(f"接管浏览器重新登录失败：{exc}")
-                raise TakeoverError(str(exc)) from exc
+            executor = self._browser_executor
+            self._browser_inflight += 1
+        try:
+            return executor.submit(relogin, **kwargs).result()
+        except TakeoverError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            console.log(f"接管浏览器重新登录失败：{exc}")
+            raise TakeoverError(str(exc)) from exc
+        finally:
+            with self._lock:
+                self._browser_inflight -= 1
 
     def read_session_key(self) -> str:
         """在接管浏览器所属线程读取当前 sessionKey Cookie；没有则返回空串。"""
@@ -402,6 +486,10 @@ class TakeoverManager:
             self._login_email = ""
             self._saved_key = ""
             self._rejected_keys = set()
+            self._notify = {}
+            self._external_auth = None
+            self._external_auth_probe = None
+            self._browser_inflight = 0
             self._idle_timeout_s = 0.0
 
     def _teardown(self):

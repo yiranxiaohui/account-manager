@@ -37,6 +37,16 @@ from server.android_sdk import InstallError as AndroidInstallError
 
 WEB_DIST = Path(__file__).resolve().parent.parent / "web" / "dist"
 
+def _external_auth_notify(cfg, email: str) -> dict:
+    """外部验证等待时的提醒配置。没配地址就只返回超时时间（不发任何请求）。"""
+    return {
+        "url": str(getattr(cfg, "external_auth_notify_url", "") or ""),
+        "method": str(getattr(cfg, "external_auth_notify_method", "POST") or "POST"),
+        "timeout_s": float(getattr(cfg, "external_auth_timeout_s", 900) or 0),
+        "link": "/takeover.html",
+        "email": email,
+    }
+
 
 async def _takeover_start_events(start):
     # 每次请求独立收取事件，读取进度不需要等待接管管理器的启动锁。
@@ -725,7 +735,8 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
             try:
                 return state.takeover.start(
                     email=email, session_key=row["session_key"], proxy=row.get("proxy") or "",
-                    idle_timeout_s=cfg.takeover_idle_timeout_min * 60, **kwargs,
+                    idle_timeout_s=cfg.takeover_idle_timeout_min * 60,
+                    notify=_external_auth_notify(cfg, email), **kwargs,
                 )
             except TakeoverBusy:
                 raise HTTPException(status_code=409, detail="已有接管会话，请先结束")
@@ -770,6 +781,7 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
                 idle_timeout_s=cfg.takeover_idle_timeout_min * 60,
                 mode="manual",
                 login_email=email,
+                notify=_external_auth_notify(cfg, email),
             )
         except TakeoverBusy:
             raise HTTPException(status_code=409, detail="已有接管会话，请先结束")
@@ -995,7 +1007,37 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
 
     @app.get("/api/takeover")
     def takeover_status(_=Depends(require_auth)):
-        return state.takeover.status()
+        """接管会话状态。额外带回外部验证（Duo/SSO）等待状态，供面板显示提示条。"""
+        info = state.takeover.status()
+        if info.get("running"):
+            pending = state.takeover.external_auth_state()
+            info = {**info, "external_auth": pending}
+        return info
+
+    @app.post("/api/takeover/passcode")
+    async def takeover_passcode(request: Request, _=Depends(require_auth)):
+        """把用户自己手机上的验证码填进外部验证页。
+
+        这里只做「代填」：码由账号主人自己的设备产生，系统不生成、不推导、不缓存。
+        body: {"code": "123456"}
+        """
+        info = state.takeover.status()
+        if not info.get("running"):
+            raise HTTPException(status_code=409, detail="当前没有活动的接管会话")
+        body = await request.json() if await request.body() else {}
+        code = str((body or {}).get("code", "") or "").strip()
+        if not code:
+            raise HTTPException(status_code=400, detail="验证码不能为空")
+        if len(code) > 32:
+            raise HTTPException(status_code=400, detail="验证码过长")
+        try:
+            ok = await asyncio.to_thread(state.takeover.fill_passcode, code=code)
+        except TakeoverError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if not ok:
+            raise HTTPException(status_code=422, detail="当前没有活动的接管会话")
+        # 码已经交给浏览器线程排队，真正填入与结果会在下一次状态轮询里回显。
+        return {"ok": True, "queued": True}
 
     @app.get("/api/vnc-auth", status_code=204)
     def vnc_auth(_=Depends(require_auth)):

@@ -89,6 +89,33 @@ const GROUPS = [
     ],
   },
   {
+    title: "外部验证（Duo / SSO）",
+    description: "登录被学校或企业的身份验证接管时，等人工确认，并按需发提醒。",
+    icon: ShieldCheck,
+    fields: [
+      {
+        key: "external_auth_timeout_s",
+        label: "等待人工确认（秒）",
+        hint: "推送确认 / 输入验证码最多等多久；超时后保留浏览器，可在接管画面里继续。",
+        type: "number",
+      },
+      {
+        key: "external_auth_notify_url",
+        label: "提醒 Webhook 地址",
+        hint: "留空不发。收到 JSON 的 title / message / body / text / url，适用于 ntfy、Gotify、Bark 等。",
+        type: "text",
+        placeholder: "https://ntfy.sh/your-topic",
+      },
+      {
+        key: "external_auth_notify_method",
+        label: "提醒请求方法",
+        hint: "默认 POST（JSON body）；GET 会把内容拼在查询参数里。",
+        type: "text",
+        placeholder: "POST",
+      },
+    ],
+  },
+  {
     title: "sub2api 对接",
     description: "用于账号同步与重新授权写回、代理导入，以及导出 sub2api 导入文件。",
     icon: Plug,

@@ -20,12 +20,23 @@ def _client(tmp_path, monkeypatch):
             self.touches = 0
             self.relogin_calls = []
             self.relogin_error = None
-        def start(self, *, email, session_key, proxy="", idle_timeout_s=900):
+            self.notify = None
+            self.external_auth = None
+            self.passcodes = []
+        def start(self, *, email, session_key, proxy="", idle_timeout_s=900,
+                  mode="account", login_email="", on_stage=None, notify=None):
             from server.takeover import TakeoverBusy
             if self._running:
                 raise TakeoverBusy("busy")
             self._running = True; self._email = email
+            self.notify = notify
             return {"email": email, "started_at": "2026-07-30T00:00:00Z"}
+        def external_auth_state(self, *, refresh=True):
+            return self.external_auth
+        def fill_passcode(self, *, code):
+            # 真实实现只把码排进队列就返回；填没填进去由下一次状态轮询回显。
+            self.passcodes.append(code)
+            return True
         def stop(self):
             self.stops += 1
             self._running = False; self._email = None
@@ -403,3 +414,74 @@ def test_takeover_heartbeat_without_running_session_returns_409(tmp_path, monkey
     app = _client(tmp_path, monkeypatch)
     c = TestClient(app); _login(c)
     assert c.post("/api/takeover/heartbeat").status_code == 409
+
+
+def test_takeover_status_exposes_external_auth_waiting(tmp_path, monkeypatch):
+    """面板靠这个字段显示「正在等 Duo 确认」提示条。"""
+    save_config(tmp_path / "config.yaml", {"panel_password": "pw"})
+    _seed_account(tmp_path, "a@x.com", session_key="sk")
+    app = _client(tmp_path, monkeypatch)
+    c = TestClient(app); _login(c)
+    assert c.post("/api/takeover/start", json={"email": "a@x.com"}).status_code == 200
+
+    mgr = app.state.cr.takeover
+    mgr.external_auth = {
+        "provider": "duo", "label": "Duo", "kind": "push",
+        "detail": "已向设备推送确认请求", "url": "https://api-x.duosecurity.com/",
+        "title": "Duo Security", "waiting": True,
+    }
+    body = c.get("/api/takeover").json()
+    assert body["external_auth"]["provider"] == "duo"
+    assert body["external_auth"]["kind"] == "push"
+    c.post("/api/takeover/stop")
+
+
+def test_takeover_passcode_requires_code(tmp_path, monkeypatch):
+    save_config(tmp_path / "config.yaml", {"panel_password": "pw"})
+    _seed_account(tmp_path, "a@x.com", session_key="sk")
+    app = _client(tmp_path, monkeypatch)
+    c = TestClient(app); _login(c)
+    assert c.post("/api/takeover/start", json={"email": "a@x.com"}).status_code == 200
+    assert c.post("/api/takeover/passcode", json={"code": "  "}).status_code == 400
+    assert c.post("/api/takeover/passcode", json={"code": "1" * 40}).status_code == 400
+    c.post("/api/takeover/stop")
+
+
+def test_takeover_passcode_needs_running_session(tmp_path, monkeypatch):
+    save_config(tmp_path / "config.yaml", {"panel_password": "pw"})
+    app = _client(tmp_path, monkeypatch)
+    c = TestClient(app); _login(c)
+    assert c.post("/api/takeover/passcode", json={"code": "123456"}).status_code == 409
+
+
+def test_takeover_passcode_queues_for_browser_thread(tmp_path, monkeypatch):
+    """码只是递给浏览器线程排队，不等它返回；真正填入结果在下一次状态轮询里回显。"""
+    save_config(tmp_path / "config.yaml", {"panel_password": "pw"})
+    _seed_account(tmp_path, "a@x.com", session_key="sk")
+    app = _client(tmp_path, monkeypatch)
+    c = TestClient(app); _login(c)
+    assert c.post("/api/takeover/start", json={"email": "a@x.com"}).status_code == 200
+    mgr = app.state.cr.takeover
+    r = c.post("/api/takeover/passcode", json={"code": "123456"})
+    assert r.status_code == 200 and r.json()["queued"] is True
+    assert mgr.passcodes == ["123456"]
+    c.post("/api/takeover/stop")
+
+
+def test_takeover_start_passes_notify_config(tmp_path, monkeypatch):
+    """提醒地址与超时来自设置，启动接管时传给浏览器句柄。"""
+    save_config(tmp_path / "config.yaml", {
+        "panel_password": "pw",
+        "external_auth_notify_url": "https://ntfy.sh/topic",
+        "external_auth_notify_method": "POST",
+        "external_auth_timeout_s": 120,
+    })
+    _seed_account(tmp_path, "a@x.com", session_key="sk")
+    app = _client(tmp_path, monkeypatch)
+    c = TestClient(app); _login(c)
+    assert c.post("/api/takeover/start", json={"email": "a@x.com"}).status_code == 200
+    notify = app.state.cr.takeover.notify
+    assert notify["url"] == "https://ntfy.sh/topic"
+    assert notify["timeout_s"] == 120
+    assert notify["email"] == "a@x.com"
+    c.post("/api/takeover/stop")

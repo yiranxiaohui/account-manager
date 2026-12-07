@@ -95,7 +95,8 @@ def test_manager_manual_mode_reads_cookie_and_tracks_saved_key():
         assert "proxy" not in m.status()
     finally:
         m.stop()
-    assert m.status() == {"running": False, "email": None, "started_at": None, "mode": None}
+    assert m.status() == {"running": False, "email": None, "started_at": None,
+                          "mode": None, "external_auth": None}
     assert m.capture_context()["saved_key"] == ""
 
 

@@ -76,6 +76,7 @@ import { StatCard, StatGrid } from "@/components/stat-card";
 import { Callout } from "@/components/callout";
 import { TipButton } from "@/components/tip-button";
 import { TakeoverProgress } from "@/components/takeover-progress";
+import { ExternalAuthNotice } from "@/components/external-auth-notice";
 import { ExportDialog } from "@/components/export-dialog";
 import { ImportDialog } from "@/components/import-dialog";
 import { ManualLoginDialog } from "@/components/manual-login-dialog";
@@ -580,6 +581,7 @@ export default function Accounts({ attach, running, navigate }) {
   const [batchUsageOrg, setBatchUsageOrg] = useState(null); // {done, total, ok, failed}
   const orgPicker = useOrgPicker();
   const [takeover, setTakeover] = useState({ running: false, email: null });
+  const [submittingPasscode, setSubmittingPasscode] = useState(false);
   const [startingTakeoverEmail, setStartingTakeoverEmail] = useState("");
   const takeoverBusyTip = startingTakeoverEmail
     ? "接管浏览器正在启动"
@@ -742,6 +744,30 @@ export default function Accounts({ attach, running, navigate }) {
     }, 5000);
     return () => clearInterval(timer);
   }, [takeover.running]);
+
+  // 接管期间定时刷新状态：除了 sessionKey，还要知道浏览器是不是停在 Duo/SSO 验证页。
+  // 用 3 秒轮询（比取 sk 的 5 秒快一点），让人一点确认面板就能跟上。
+  useEffect(() => {
+    if (!takeover.running) return undefined;
+    const timer = setInterval(() => {
+      if (busyRef.current) return;
+      api.takeoverStatus().then(setTakeover).catch(() => {});
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [takeover.running]);
+
+  async function submitPasscode(code) {
+    setSubmittingPasscode(true);
+    try {
+      await api.takeoverPasscode(code);
+      toast.success("已填入验证码，页面会继续");
+      api.takeoverStatus().then(setTakeover).catch(() => {});
+    } catch (e) {
+      toast.error(e.body?.detail || `填入验证码失败（${e.status || "?"}）`);
+    } finally {
+      setSubmittingPasscode(false);
+    }
+  }
 
   const captureNow = async () => {
     busyRef.current = true;
@@ -1293,6 +1319,13 @@ export default function Accounts({ attach, running, navigate }) {
               }
             >
               {takeover.started_at && <span className="block">就绪时间 {fmtDateTime(takeover.started_at)}</span>}
+              <ExternalAuthNotice
+                state={takeover.external_auth}
+                since={takeover.started_at}
+                busy={submittingPasscode}
+                onOpen={() => window.open("/takeover.html", "_blank", "noopener,noreferrer")}
+                onPasscode={submitPasscode}
+              />
               {takeover.mode === "manual" && !takeover.email
                 ? "在接管画面完成登录后，会自动提取 sessionKey 并新建账号。"
                 : "接管期间每 5 秒自动提取一次 sessionKey，有变化时自动入库。"}

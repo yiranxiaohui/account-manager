@@ -35,6 +35,11 @@ class Config:
     takeover_idle_timeout_min: int = 15
     # Android 模拟器：画面页关闭后多久自动停止（分钟，<=0 表示不自动停止）。
     android_idle_timeout_min: int = 30
+    # 外部 SSO / 多因素验证（Duo 等）：需要人确认时最多等多久（秒）。
+    external_auth_timeout_s: int = 900
+    # 等待外部验证时发提醒的 HTTP 地址与方法（留空不发）。
+    external_auth_notify_url: str = ""
+    external_auth_notify_method: str = "POST"
     # 开放 API（/api/v1/*）：独立于面板登录，用 API Key 鉴权；默认关闭。
     api_enabled: bool = False
     api_key: str = ""
@@ -68,6 +73,7 @@ def load_config(path: Path) -> Config:
     nodes = tuple(_load_node(n) for n in (xui.get("nodes") or []))
     tk = raw.get("takeover", {}) or {}
     ad = raw.get("android", {}) or {}
+    ea = raw.get("external_auth", {}) or {}
     api = raw.get("api", {}) or {}
     oa = raw.get("oauth", {}) or {}
     s2 = raw.get("sub2api", {}) or {}
@@ -91,6 +97,9 @@ def load_config(path: Path) -> Config:
         takeover_enabled=bool(tk.get("enabled", True)),
         takeover_idle_timeout_min=int(tk.get("idle_timeout_min", 15)),
         android_idle_timeout_min=int(ad.get("idle_timeout_min", 30)),
+        external_auth_timeout_s=int(ea.get("timeout_s", 900)),
+        external_auth_notify_url=str(ea.get("notify_url", "") or ""),
+        external_auth_notify_method=str(ea.get("notify_method", "POST") or "POST"),
         api_enabled=bool(api.get("enabled", False)),
         api_key=str(api.get("key", "") or ""),
         oauth_auto_after_register=bool(oa.get("auto_after_register", False)),
@@ -113,6 +122,9 @@ _FIELD_MAP = {
     "takeover_enabled": ("takeover", "enabled"),
     "takeover_idle_timeout_min": ("takeover", "idle_timeout_min"),
     "android_idle_timeout_min": ("android", "idle_timeout_min"),
+    "external_auth_timeout_s": ("external_auth", "timeout_s"),
+    "external_auth_notify_url": ("external_auth", "notify_url"),
+    "external_auth_notify_method": ("external_auth", "notify_method"),
     "api_enabled": ("api", "enabled"),
     "api_key": ("api", "key"),
     "oauth_auto_after_register": ("oauth", "auto_after_register"),
@@ -154,7 +166,8 @@ def _save_config(path: Path, updates: dict) -> Config:
             merged.append(node)
         cfg = replace(cfg, xui_nodes=tuple(merged))
     out: dict = {"panel": {}, "anymail": {}, "register": {}, "xui": {}, "takeover": {},
-                 "android": {}, "api": {}, "oauth": {}, "sub2api": {}}
+                 "android": {}, "api": {}, "oauth": {}, "sub2api": {},
+                 "external_auth": {}}
     for field, (section, key) in _FIELD_MAP.items():
         out[section][key] = getattr(cfg, field)
     out["register"]["proxies"] = [dict(p) for p in cfg.saved_proxies]

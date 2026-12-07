@@ -24,7 +24,9 @@ from account_manager.browser import (
 from typing import TYPE_CHECKING
 
 from account_manager.console import banner, log
+from account_manager.external_auth import detect as detect_external_auth, wait_handoff
 from account_manager.mailbox import prepare_mailbox
+from account_manager.notify import send_async
 from account_manager.proxy_pool import ProvisionedProxy, ProxyPool, XuiNode
 
 if TYPE_CHECKING:
@@ -56,6 +58,51 @@ def _report_manual_fallback(mailbox: Mailbox, client: AnyMailClient) -> None:
         "如果收到的是验证码，也可以在浏览器里手动填入。")
 
 
+def _external_auth_timeout(config: "Config" | None) -> float:
+    """外部验证等待时长（秒）。没配置 / 配置非法时用 900。"""
+    if config is None:
+        return 900.0
+    try:
+        return max(0.0, float(getattr(config, "external_auth_timeout_s", 900)))
+    except (TypeError, ValueError):
+        return 900.0
+
+
+def _wait_external_auth(page, config: "Config" | None) -> None:
+    """登录被学校 SSO / Duo 接管时等人工完成，超时抛错。
+
+    只等人工操作：不自动批准推送、不生成验证码。超时后抛错保留已建好的邮箱与
+    凭证，让人工后续在面板里接管处理，而不是让后续步骤白等到自己超时。
+    """
+    current = detect_external_auth(page)
+    if not current.provider:
+        return
+    timeout_s = _external_auth_timeout(config)
+    log(f"登录被外部身份验证接管（{current.label}），需要人工确认，最多等 {int(timeout_s)}s。")
+    notify_url = str(getattr(config, "external_auth_notify_url", "") or "") if config else ""
+    notify_method = (
+        str(getattr(config, "external_auth_notify_method", "POST") or "POST")
+        if config else "POST"
+    )
+    announced = {"done": False}
+
+    def on_waiting(snapshot) -> None:
+        log(f"{snapshot.describe()}，页面地址：{snapshot.url}")
+        if notify_url and not announced["done"]:
+            announced["done"] = True
+            send_async(notify_url, "注册阶段需要人工完成 Duo/SSO 验证",
+                       f"{snapshot.describe()}。请到面板接管该账号继续。",
+                       method=notify_method)
+
+    pending = wait_handoff(page, timeout_s=timeout_s, on_waiting=on_waiting)
+    if pending is not None:
+        raise RuntimeError(
+            f"等待{pending.label}确认超时（{int(timeout_s)}s）；"
+            "请在面板手动登录/接管该账号，完成验证后再取 sessionKey。"
+        )
+    log("外部验证已放行，继续自动完成登录。")
+
+
 def run_browser(
     client: AnyMailClient,
     mailbox: Mailbox,
@@ -68,12 +115,14 @@ def run_browser(
     poll_client: AnyMailClient | None = None,
     mail_key: str = "",
     proxy_meta: dict | None = None,
+    config: "Config" | None = None,
 ) -> dict | None:
     """跑浏览器登录/建号。成功拿到 sessionKey 时返回账号 dict，否则 None。
 
     poll_client：接码轮询用的客户端（子 key）；None 时回落用 client（父 key）。
     mail_key：随账号导出的子 key 明文；降级时空串，父 key 绝不写进导出。
     proxy_meta：3x-ui 专属代理的 {node, inbound_id, expiry_ms}；随账号写入 extra["xui"]。
+    config：面板配置，用 external_auth 段的外部验证等待时长与提醒地址。
     """
     poll = poll_client or client
     account: dict | None = None
@@ -150,6 +199,8 @@ def run_browser(
                     if not auto_login:
                         log("--no-auto-login，请自己打开上面的链接。")
                     elif open_magic_link(page, link):
+                        # 学校/企业邮箱会在打开链接后再跳一次 SSO + Duo，先把人工那一步等过去。
+                        _wait_external_auth(page, config)
                         # 硬等 3 秒经常截到转圈页；改为等到 onboarding/主界面再继续。
                         ok = finish_after_auth(page, display_name=display_name)
                         if not ok:
@@ -170,6 +221,7 @@ def run_browser(
                     else:
                         page.wait_for_timeout(3_000)
                         screenshot(page, "after_code.png")
+                        _wait_external_auth(page, config)
                         if hcaptcha_visible(page):
                             screenshot(page, "hcaptcha.png")
                             banner("需要人工拖拽 hCaptcha 验证")
@@ -309,6 +361,7 @@ def run(
                 if provisioned
                 else None
             ),
+            config=config,
         )
     except BaseException:
         # run_browser 抛异常时这里拿不到它内部的 account 变量，没有轻量通道能
