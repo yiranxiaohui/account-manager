@@ -11,6 +11,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Rss,
   Search,
   SearchX,
   Server,
@@ -68,6 +69,7 @@ import { ProxyEditDialog } from "@/components/proxy-edit-dialog";
 import { ProbeResult } from "@/components/proxy-probe-result";
 import { SegmentedTabs } from "@/components/segmented-tabs";
 import { Sub2apiProxyImportDialog } from "@/components/sub2api-proxy-import-dialog";
+import { ProxySubscriptionDialog } from "@/components/proxy-subscription-dialog";
 
 const TEST_CONCURRENCY = 4;
 
@@ -78,6 +80,7 @@ function normalizeBase(raw) {
 }
 
 const isSub2api = (p) => p.source === "sub2api";
+const isSubscription = (p) => p.source === "subscription";
 
 // 测试结果对应的地址指纹（不含凭据）；同步或编辑改了协议/主机/端口后旧结果作废
 function addrKey(url) {
@@ -86,6 +89,9 @@ function addrKey(url) {
 }
 
 function SourceBadge({ entry, currentBase }) {
+  if (isSubscription(entry)) {
+    return <Pill tone={entry.active === false ? "muted" : "highlight"}>机场订阅</Pill>;
+  }
   if (!isSub2api(entry)) {
     return <Badge variant="outline" className="font-normal text-muted-foreground">手动</Badge>;
   }
@@ -147,6 +153,7 @@ export default function Proxies({ navigate }) {
   const [selected, setSelected] = useState(() => new Set());
   const [edit, setEdit] = useState({ open: false, entry: null });
   const [importOpen, setImportOpen] = useState(false);
+  const [subscriptionOpen, setSubscriptionOpen] = useState(false);
   const [confirm, setConfirm] = useState(null); // {title, description, onConfirm}
   const [missing, setMissing] = useState(() => new Set());
   const [syncing, setSyncing] = useState(false);
@@ -202,16 +209,18 @@ export default function Proxies({ navigate }) {
 
   const counts = useMemo(() => ({
     all: items.length,
-    manual: items.filter((p) => !isSub2api(p)).length,
+    manual: items.filter((p) => !isSub2api(p) && !isSubscription(p)).length,
     sub2api: items.filter(isSub2api).length,
+    subscription: items.filter(isSubscription).length,
     ok: items.filter((p) => valid[p.id]?.ok).length,
     failed: items.filter((p) => valid[p.id] && !valid[p.id].ok).length,
   }), [items, valid]);
 
   const q = query.trim().toLowerCase();
   const visible = useMemo(() => items.filter((p) => {
-    if (filter === "manual" && isSub2api(p)) return false;
+    if (filter === "manual" && (isSub2api(p) || isSubscription(p))) return false;
     if (filter === "sub2api" && !isSub2api(p)) return false;
+    if (filter === "subscription" && !isSubscription(p)) return false;
     if (filter === "failed" && !(valid[p.id] && !valid[p.id].ok)) return false;
     if (!q) return true;
     const parsed = parseProxyUrl(p.url);
@@ -288,6 +297,12 @@ export default function Proxies({ navigate }) {
 
   function askDelete(list) {
     if (!list.length) return;
+    const managed = list.filter(isSubscription);
+    if (managed.length) {
+      toast.error("机场订阅节点由订阅管理，请在「机场订阅」里刷新或删除整个订阅", { duration: 6000 });
+      list = list.filter((p) => !isSubscription(p));
+      if (!list.length) return;
+    }
     // 仍被账号使用的代理不能删：账号代理只能来自代理池
     const used = list.filter((p) => usage[p.id]);
     const deletable = list.filter((p) => !usage[p.id]);
@@ -338,6 +353,7 @@ export default function Proxies({ navigate }) {
     ["all", "全部", counts.all],
     ["manual", "手动", counts.manual],
     ["sub2api", "sub2api", counts.sub2api],
+    ...(counts.subscription ? [["subscription", "机场订阅", counts.subscription]] : []),
     ...(counts.failed ? [["failed", "不可用", counts.failed]] : []),
   ];
 
@@ -346,7 +362,7 @@ export default function Proxies({ navigate }) {
       <PageHeader
         icon={Globe}
         title="代理池"
-        description="保存常用代理，供注册任务、sessionKey 导入、手动登录与账号绑定选择；也可以直接导入 sub2api 里的代理。账号只能使用这里的代理：修改地址后已绑定的账号会跟着使用新地址，仍被账号使用的代理不能删除。"
+        description="保存常用代理，供注册任务、sessionKey 导入、手动登录与账号绑定选择；支持从 sub2api 导入，也支持机场订阅自动解析并通过 Xray 提供本地 SOCKS5 节点。账号只能使用这里的代理，修改地址后已绑定的账号会跟着使用新地址。"
         actions={
           <>
             {counts.sub2api > 0 && (
@@ -355,6 +371,9 @@ export default function Proxies({ navigate }) {
                 <RefreshCw className={cn(syncing && "animate-spin")} /> 同步 sub2api
               </TipButton>
             )}
+            <Button variant="outline" onClick={() => setSubscriptionOpen(true)} disabled={busy}>
+              <Rss /> 机场订阅
+            </Button>
             <Button variant="outline" onClick={() => setImportOpen(true)} disabled={busy}>
               <Download /> 从 sub2api 导入
             </Button>
@@ -450,6 +469,9 @@ export default function Proxies({ navigate }) {
               <Button variant="outline" onClick={() => setImportOpen(true)}>
                 <Download /> 从 sub2api 导入
               </Button>
+              <Button variant="outline" onClick={() => setSubscriptionOpen(true)}>
+                <Rss /> 添加机场订阅
+              </Button>
               <Button onClick={() => setEdit({ open: true, entry: null })}>
                 <Plus /> 添加代理
               </Button>
@@ -540,11 +562,11 @@ export default function Proxies({ navigate }) {
                         <FlaskConical />
                       </TipButton>
                       <TipButton variant="ghost" size="icon-sm" tip="编辑"
-                        disabled={busy} onClick={() => setEdit({ open: true, entry: p })}>
+                        disabled={busy || isSubscription(p)} onClick={() => setEdit({ open: true, entry: p })}>
                         <Pencil />
                       </TipButton>
                       <TipButton variant="ghost" size="icon-sm" tip="删除"
-                        className="text-destructive hover:text-destructive" disabled={busy}
+                        className="text-destructive hover:text-destructive" disabled={busy || isSubscription(p)}
                         onClick={() => askDelete([p])}>
                         <Trash2 />
                       </TipButton>
@@ -568,6 +590,11 @@ export default function Proxies({ navigate }) {
         onOpenChange={setImportOpen}
         onImported={reload}
         navigate={navigate}
+      />
+      <ProxySubscriptionDialog
+        open={subscriptionOpen}
+        onOpenChange={setSubscriptionOpen}
+        onChanged={reload}
       />
       <AlertDialog open={!!confirm} onOpenChange={(o) => !o && setConfirm(null)}>
         <AlertDialogContent size="sm">

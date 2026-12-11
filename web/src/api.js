@@ -255,6 +255,28 @@ export const api = {
   // { usage: { 代理池条目 id: 绑定的账号数 }, accounts: { 代理池条目 id: [{ email, display_name, check_status }] } }
   proxyUsage: () => fetch("/api/proxies/usage").then(j),
 
+  proxySubscriptions: () => fetch("/api/proxy-subscriptions").then(j),
+
+  proxySubscriptionCreate: (body) =>
+    fetch("/api/proxy-subscriptions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }).then(j),
+
+  proxySubscriptionUpdate: (id, body) =>
+    fetch(`/api/proxy-subscriptions/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }).then(j),
+
+  proxySubscriptionRefresh: (id) =>
+    fetch(`/api/proxy-subscriptions/${encodeURIComponent(id)}/refresh`, { method: "POST" }).then(j),
+
+  proxySubscriptionDelete: (id) =>
+    fetch(`/api/proxy-subscriptions/${encodeURIComponent(id)}`, { method: "DELETE" }).then(j),
+
   xuiTest: (node) =>
     fetch("/api/xui/test", {
       method: "POST",

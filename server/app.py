@@ -34,6 +34,7 @@ from server.runner import RunnerBusy
 from server.takeover import TakeoverBusy, TakeoverError
 from server.android import AndroidBusy, AndroidError
 from server.android_sdk import InstallError as AndroidInstallError
+from server.proxy_subscriptions import ProxySubscriptionError
 
 WEB_DIST = Path(__file__).resolve().parent.parent / "web" / "dist"
 
@@ -183,6 +184,48 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
             "usage": {pid: len(items) for pid, items in accounts.items()},
             "accounts": accounts,
         }
+
+    @app.get("/api/proxy-subscriptions")
+    def proxy_subscriptions(_=Depends(require_auth)):
+        return {"subscriptions": state.subscriptions.list()}
+
+    @app.post("/api/proxy-subscriptions", status_code=201)
+    async def proxy_subscription_create(request: Request, _=Depends(require_auth)):
+        body = await _json_object(request)
+        try:
+            result = await asyncio.to_thread(
+                state.subscriptions.create,
+                body.get("name"),
+                body.get("url"),
+                interval=body.get("refresh_interval_min", 360),
+                enabled=body.get("enabled", True),
+            )
+        except ProxySubscriptionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        return result
+
+    @app.patch("/api/proxy-subscriptions/{subscription_id}")
+    async def proxy_subscription_update(subscription_id: str, request: Request, _=Depends(require_auth)):
+        body = await _json_object(request)
+        try:
+            return await asyncio.to_thread(state.subscriptions.update, subscription_id, body)
+        except ProxySubscriptionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @app.post("/api/proxy-subscriptions/{subscription_id}/refresh")
+    async def proxy_subscription_refresh(subscription_id: str, _=Depends(require_auth)):
+        try:
+            return await asyncio.to_thread(state.subscriptions.refresh, subscription_id)
+        except ProxySubscriptionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @app.delete("/api/proxy-subscriptions/{subscription_id}")
+    async def proxy_subscription_delete(subscription_id: str, _=Depends(require_auth)):
+        try:
+            await asyncio.to_thread(state.subscriptions.delete, subscription_id)
+        except ProxySubscriptionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return {"ok": True}
 
     @app.post("/api/xui/test")
     async def xui_test(request: Request, _=Depends(require_auth)):
@@ -1133,6 +1176,11 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
         # stop() 幂等，没在跑也安全。
         state.takeover.stop()
         state.android.stop()
+        state.subscriptions.stop()
+
+    @app.on_event("startup")
+    def _start_proxy_subscriptions():
+        state.subscriptions.start()
 
     open_api.register_open_api(
         app, state, start_registration=start_registration, account_rows=_account_rows,

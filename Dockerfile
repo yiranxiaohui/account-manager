@@ -29,8 +29,28 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     nginx \
     supervisor \
     openssl \
-    ca-certificates && \
+    ca-certificates \
+    curl \
+    unzip && \
     rm -rf /var/lib/apt/lists/*
+ARG XRAY_VERSION=26.11.9
+ARG XRAY_SHA256_AMD64=b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82
+ARG XRAY_SHA256_ARM64=64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be
+RUN arch="$(dpkg --print-architecture)" && \
+    case "$arch" in \
+      amd64) asset="Xray-linux-64.zip"; sha="$XRAY_SHA256_AMD64" ;; \
+      arm64) asset="Xray-linux-arm64-v8a.zip"; sha="$XRAY_SHA256_ARM64" ;; \
+      *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
+    esac && \
+    curl -fsSL --retry 3 "https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION}/${asset}" -o /tmp/xray.zip && \
+    echo "$sha  /tmp/xray.zip" | sha256sum -c - && \
+    unzip -p /tmp/xray.zip xray > /usr/local/bin/xray && \
+    mkdir -p /usr/share/doc/xray && \
+    unzip -p /tmp/xray.zip LICENSE > /usr/share/doc/xray/LICENSE && \
+    chmod 0755 /usr/local/bin/xray && \
+    /usr/local/bin/xray version && \
+    rm -f /tmp/xray.zip
+ENV ACCOUNT_MANAGER_XRAY_BIN=/usr/local/bin/xray
 RUN pip install --no-cache-dir uv
 # Selkies：把接管虚拟屏以 H.264 视频流经 WebSocket 推给网页。
 # 装在独立 venv，依赖不与面板混在一起；面板只按 ACCOUNT_MANAGER_SELKIES_BIN 调用它。

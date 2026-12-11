@@ -48,7 +48,7 @@ docker compose up -d
 
 面板里改的设置会写回 `config.yaml`，接口和日志里 AnyMail Key 等敏感字段做了脱敏。
 
-镜像已不再内置 Xray。从旧版升级时，如果注册代理仍是 `socks5h://127.0.0.1:10808`，启动时会按 `data/xray/config.json` 自动改回原 SOCKS5 上游；上游不是 SOCKS5 或文件缺失时保持原值并在日志提示，需在设置页重新填写。迁移后可手动删除 `data/xray/`。
+镜像内置 Xray 供「机场订阅」节点转换使用。升级旧版时，如果注册代理仍是 `socks5h://127.0.0.1:10808`，启动时会按旧的 `data/xray/config.json` 自动改回原 SOCKS5 上游；上游不是 SOCKS5 或文件缺失时保持原值并在日志提示，需在设置页重新填写。旧配置迁移后仍可删除旧的 `data/xray/config.json`，但请保留订阅功能生成的 `data/xray/proxy-subscriptions-xray.json`。
 
 带认证的 SOCKS5 由本地中继完成认证，目标域名交给上游解析。单次连接尝试（含 DNS、TCP、认证与 CONNECT）最多 5 秒，全部重试及退避共用 12 秒预算；错误日志会标明失败阶段。客户端断开或接管停止时，排队和握手会取消；已建立的隧道不会因短暂无数据而被回收，以免截断等待中的响应或 SSE。
 
@@ -314,6 +314,14 @@ sub2api 里的 Claude OAuth 账号 refresh_token 失效（如 `invalid_grant`）
   仍被账号使用的条目不能删除（批量删除时跳过它们），需先在账号管理里为这些账号更换代理。
 - 面板里所有选择代理池代理的下拉框（账号新增 / 编辑、批量更换代理、导入 SK、手动登录、注册任务）
   在每个条目右侧显示当前绑定它的账号数，每次展开下拉框时从 `GET /api/proxies/usage` 刷新。
+
+### 机场订阅与 V2Ray 节点
+
+「代理池 → 机场订阅」可以保存一个 HTTP(S) 订阅地址，并解析常见的 Clash YAML/JSON、Base64 节点列表和 V2Ray URI。当前支持 VMess、VLESS（包括 Reality）、Trojan、Shadowsocks、HTTP 与 SOCKS5 节点。
+
+每个节点由镜像内的 Xray 核心转换成 `127.0.0.1` 上的独立 SOCKS5 端口，再作为代理池条目供账号绑定。订阅刷新时，仍存在的节点会保留原来的代理池 ID、本地端口和账号绑定，失效节点会标记为停用。订阅状态保存在 `data/proxy-subscriptions.json`，生成的 Xray 配置在 `data/xray/proxy-subscriptions-xray.json`，两者都属于持久数据。
+
+订阅按设置的间隔自动刷新，也可以在面板手动刷新。删除仍被账号使用的订阅节点前，需要先给这些账号更换代理。订阅 URL 可能包含机场访问令牌，只应使用 HTTPS 并按密码处理。
 
 ## 开放 API（触发注册、按需导出）
 

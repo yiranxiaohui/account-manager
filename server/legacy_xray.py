@@ -1,8 +1,8 @@
-"""内嵌 Xray 已移除后的一次性兼容迁移。
+"""旧版内嵌 Xray 配置的一次性兼容迁移。
 
 旧版本把注册代理设为 Xray 的 loopback 入口 ``socks5h://127.0.0.1:10808``，
 Xray 再把 TCP 原样转发到 ``data/xray/config.json`` 里唯一的 SOCKS5 上游。
-镜像不再带 Xray 后该端口无人监听，因此启动时把注册代理改回那个上游，
+旧配置使用的是已经废弃的固定入口，启动时把注册代理改回那个上游，
 出口保持不变。读不到可迁移的 SOCKS5 上游时保持原值（注册会连接失败），
 宁可报错也不悄悄改成直连。
 """
@@ -48,9 +48,9 @@ def migrate_register_proxy(config_path: Path, data_dir: Path) -> bool:
         return False
     upstream = _upstream_from_xray_config(Path(data_dir) / "xray" / "config.json")
     if upstream is None:
-        log("注册代理仍指向已移除的内嵌 Xray（127.0.0.1:10808），"
+        log("注册代理仍指向旧版内嵌 Xray 入口（127.0.0.1:10808），"
             "且未找到可迁移的 SOCKS5 上游，请在设置页重新填写注册代理。")
         return False
     save_config(config_path, {"register_proxy": upstream})
-    log("内嵌 Xray 已移除：注册代理已改回原 SOCKS5 上游。")
+    log("旧版内嵌 Xray 配置已迁移：注册代理已改回原 SOCKS5 上游。")
     return True
