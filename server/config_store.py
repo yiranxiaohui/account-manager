@@ -196,9 +196,10 @@ def to_dict(cfg: Config) -> dict:
     return d
 
 
-# 代理条目来源：手动添加的条目不带 source；从 sub2api 导入的条目记下来源实例与
-# sub2api 代理 ID，之后「同步」时据此更新地址，并与手动条目区分展示。
+# 代理条目来源：手动添加的条目不带 source；从 sub2api 或订阅导入的条目记录来源，
+# 之后刷新时据此更新地址，并与手动条目区分展示。
 PROXY_SOURCE_SUB2API = "sub2api"
+PROXY_SOURCE_SUBSCRIPTION = "subscription"
 _PROXY_LABEL_MAX = 120
 
 
@@ -206,6 +207,23 @@ def _proxy_source(entry: dict) -> dict:
     source = entry.get("source")
     if source in (None, "", "manual"):
         return {}
+    if source == PROXY_SOURCE_SUBSCRIPTION:
+        subscription_id = entry.get("subscription_id")
+        node_id = entry.get("subscription_node_id")
+        if not isinstance(subscription_id, str) or not subscription_id.strip():
+            raise ValueError("订阅代理缺少订阅 ID")
+        if not isinstance(node_id, str) or not node_id.strip():
+            raise ValueError("订阅代理缺少节点 ID")
+        out = {
+            "source": source,
+            "subscription_id": subscription_id.strip(),
+            "subscription_node_id": node_id.strip(),
+            "active": bool(entry.get("active", True)),
+        }
+        location = entry.get("location")
+        if isinstance(location, str) and location.strip():
+            out["location"] = location.strip()[:_PROXY_LABEL_MAX]
+        return out
     if source != PROXY_SOURCE_SUB2API:
         raise ValueError("代理来源无效")
     source_id = entry.get("source_id")

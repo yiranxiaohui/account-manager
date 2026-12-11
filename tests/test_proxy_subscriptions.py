@@ -1,0 +1,73 @@
+from __future__ import annotations
+
+import sys
+import textwrap
+
+from server.config_store import load_config, save_config
+from server.proxy_subscriptions import ProxySubscriptionManager
+
+
+def _fake_xray(tmp_path):
+    path = tmp_path / "fake-xray"
+    path.write_text(textwrap.dedent(f"""\
+        #!{sys.executable}
+        import signal, time
+        signal.signal(signal.SIGTERM, lambda *_: raise_system_exit())
+        def raise_system_exit():
+            raise SystemExit(0)
+        while True:
+            time.sleep(1)
+    """), encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
+def test_refresh_keeps_local_proxy_id_and_port(tmp_path):
+    config_path = tmp_path / "config.yaml"
+    save_config(config_path, {})
+    vmess = "vmess://eyJwcyI6ICJub2RlIiwgImFkZCI6ICJleGFtcGxlLmNvbSIsICJwb3J0IjogNDQzLCAiaWQiOiAiMTExMTExMTEtMTExMS0xMTExLTExMTEtMTExMTExMTExMTExIiwgImFpZCI6IDAsICJuZXQiOiAidGNwIiwgInRscyI6ICJ0bHMifQ=="
+    manager = ProxySubscriptionManager(
+        tmp_path,
+        config_path,
+        now_fn=lambda: "2026-12-11T00:00:00Z",
+        xray_bin=_fake_xray(tmp_path),
+        fetch_fn=lambda _: vmess,
+    )
+    try:
+        first = manager.create("机场", "https://sub.example/list", interval=60)
+        first_node = first["nodes"][0]
+        assert first_node["proxy_id"]
+        assert first_node["local_port"]
+        assert load_config(config_path).saved_proxies[0]["source"] == "subscription"
+
+        second = manager.refresh(first["id"])
+        second_node = second["nodes"][0]
+        assert second_node["proxy_id"] == first_node["proxy_id"]
+        assert second_node["local_port"] == first_node["local_port"]
+    finally:
+        manager.stop()
+
+
+def test_delete_rejects_nodes_in_use(tmp_path):
+    config_path = tmp_path / "config.yaml"
+    save_config(config_path, {})
+    manager = ProxySubscriptionManager(
+        tmp_path,
+        config_path,
+        now_fn=lambda: "2026-12-11T00:00:00Z",
+        xray_bin=_fake_xray(tmp_path),
+        fetch_fn=lambda _: "vless://11111111-1111-1111-1111-111111111111@example.com:443",
+        usage_fn=lambda: {"used": ["a@example.com"]},
+    )
+    try:
+        item = manager.create("机场", "https://sub.example/list")
+        manager._subscriptions[0]["nodes"][0]["proxy_id"] = "used"
+        manager._save()
+        try:
+            manager.delete(item["id"])
+        except ValueError as exc:
+            assert "账号使用" in str(exc)
+        else:
+            raise AssertionError("删除已绑定节点没有被拒绝")
+    finally:
+        manager.stop()

@@ -11,6 +11,7 @@ from server.legacy_xray import migrate_register_proxy
 from server.runner import Runner
 from server.takeover import TakeoverManager
 from server.android import AndroidManager
+from server.proxy_subscriptions import ProxySubscriptionManager
 
 
 DB_FILENAME = "account-manager.db"
@@ -55,6 +56,13 @@ class AppState:
             now_fn=now_fn, profiles_dir=self.data_dir / "browser-profiles",
         )
         self.android = AndroidManager(self.data_dir, now_fn=now_fn)
+        self.subscriptions = ProxySubscriptionManager(
+            self.data_dir,
+            self.config_path,
+            now_fn=now_fn,
+            usage_fn=lambda: db.proxy_usage(self.conn),
+            reconcile_fn=self.reconcile_account_proxies,
+        )
 
     def config(self) -> Config:
         return load_config(self.config_path)

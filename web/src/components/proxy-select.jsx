@@ -87,8 +87,9 @@ export function ProxySelect({
   ].filter(Boolean);
   const pool = proxies.map((p) => ({
     value: p.id,
-    label: p.name,
-    hint: proxyOptionHint(p),
+    label: p.active === false ? `${p.name}（已停用）` : p.name,
+    hint: p.active === false ? [proxyOptionHint(p), "订阅节点暂不可用"].filter(Boolean).join(" · ") : proxyOptionHint(p),
+    disabled: p.active === false && p.id !== value,
     meta: usage ? <UsageCount count={usage[p.id] || 0} /> : undefined,
   }));
   // 分组标题右侧给账号数一列加表头（pr-6 + 标题自身 px-2 与选项的 pr-8 对齐）
