@@ -384,7 +384,7 @@ def _sync_session_key(context, session_key: str) -> None:
 
 def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = ":100",
                           login_email: str = "", profile_dir=None, on_stage=None,
-                          notify: dict | None = None):
+                          notify: dict | None = None, provider: str = "claude"):
     """开一个 claude.ai 的 Google Chrome（挂在指定 X display 上），返回带 .close() 的句柄。
 
     有 session_key 时按需同步 Cookie 打开已登录首页；为空时是「手动登录」模式：
@@ -426,6 +426,9 @@ def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = "
         # 持久化上下文启动时自带一个空白标签页，直接复用，接管画面里不留多余空页。
         context = session.context
         page = context.pages[0] if context.pages else context.new_page()
+        if provider == "chatgpt":
+            _open_takeover_page(page, "https://chatgpt.com/")
+            return _BrowserHandle(session, relay, page, notify=notify)
         if not session_key:
             if _open_takeover_page(page, LOGIN_URL):
                 log("手动登录浏览器已打开 claude.ai 登录页（页面在接管画面中继续加载）。")
@@ -443,5 +446,5 @@ def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = "
         session.close()
         if relay is not None:
             relay.stop()
-        raise RuntimeError(f"同步 sessionKey / 打开 claude.ai 失败（{exc}）。") from exc
+        raise RuntimeError(f"打开接管页面失败（{exc}）。") from exc
     return _BrowserHandle(session, relay, page, notify=notify)

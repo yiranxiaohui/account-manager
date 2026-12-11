@@ -204,6 +204,7 @@ class TakeoverManager:
                 "email": self._email,
                 "started_at": self._started_at,
                 "mode": self._mode,
+                **({"profile_email": self._login_email} if self._mode == "chatgpt" else {}),
                 "external_auth": self._external_auth,
             }
 
@@ -217,6 +218,8 @@ class TakeoverManager:
         with self._lock:
             if not self._active or self._browser is None or self._browser_executor is None:
                 self._external_auth = None
+                return None
+            if self._mode == "chatgpt":
                 return None
             snapshot = getattr(self._browser, "external_auth_snapshot", None)
             cached = snapshot() if callable(snapshot) else None
@@ -312,12 +315,16 @@ class TakeoverManager:
                 self._browser_executor = ThreadPoolExecutor(
                     max_workers=1, thread_name_prefix="takeover-browser",
                 )
-                # 手动登录始终使用空白临时资料，不能复用用户填写但尚未验证的邮箱。
-                self._profile_dir = self.profile_path(email) if mode == "account" and email else None
-                self._profile_email = email if self._profile_dir is not None else None
+                if mode == "chatgpt":
+                    self._profile_dir = self.profile_path(login_email, provider="chatgpt")
+                    if self._profile_dir is None or not login_email:
+                        raise TakeoverError("ChatGPT 接管需要邮箱和浏览器资料目录")
+                elif mode == "account" and email:
+                    self._profile_dir = self.profile_path(email)
+                    self._profile_email = email
                 if self._profile_dir is not None:
-                    self.profiles_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-                    self.profiles_dir.chmod(0o700)
+                    self._profile_dir.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+                    self._profile_dir.parent.chmod(0o700)
                     if (self._profile_dir / PROFILE_DISCARD_MARKER).exists():
                         shutil.rmtree(self._profile_dir)
                 self._browser = self._browser_executor.submit(
@@ -326,6 +333,7 @@ class TakeoverManager:
                     proxy=proxy,
                     display=self.display,
                     login_email=login_email,
+                    **({"provider": "chatgpt"} if mode == "chatgpt" else {}),
                     **({"profile_dir": self._profile_dir} if self._profile_dir is not None else {}),
                     **({"on_stage": on_stage} if on_stage else {}),
                     **({"notify": notify} if notify else {}),
@@ -385,6 +393,8 @@ class TakeoverManager:
         with self._lock:
             if not self._active or self._browser is None or self._browser_executor is None:
                 raise TakeoverError("当前没有活动的接管会话")
+            if self._mode == "chatgpt":
+                raise TakeoverError("请在接管画面中登录 ChatGPT")
             relogin = getattr(self._browser, "relogin", None)
             if not callable(relogin):
                 raise TakeoverError("当前接管浏览器不支持重新登录")
@@ -406,6 +416,8 @@ class TakeoverManager:
         with self._lock:
             if not self._active or self._browser is None or self._browser_executor is None:
                 raise TakeoverError("当前没有活动的接管会话")
+            if self._mode == "chatgpt":
+                raise TakeoverError("ChatGPT 接管不支持提取 Claude sessionKey")
             reader = getattr(self._browser, "session_key", None)
             if not callable(reader):
                 raise TakeoverError("当前接管浏览器不支持读取 sessionKey")
@@ -426,11 +438,12 @@ class TakeoverManager:
             self._email = email
             self._saved_key = session_key
 
-    def profile_path(self, email: str) -> Path | None:
+    def profile_path(self, email: str, *, provider="claude") -> Path | None:
         if self.profiles_dir is None:
             return None
         key = hashlib.sha256(email.strip().lower().encode("utf-8")).hexdigest()
-        return self.profiles_dir / key
+        base = self.profiles_dir / "chatgpt" if provider == "chatgpt" else self.profiles_dir
+        return base / key
 
     def check_profiles_idle(self, emails) -> None:
         with self._lock:
@@ -503,7 +516,7 @@ class TakeoverManager:
                 console.log(f"停止接管窗口自适应失败：{exc}")
         browser = self._browser
         browser_executor = self._browser_executor
-        if self._active and self._profile_dir is not None and browser_executor is not None:
+        if self._active and self._mode == "account" and self._profile_dir is not None and browser_executor is not None:
             reader = getattr(browser, "session_key", None)
             if callable(reader):
                 try:

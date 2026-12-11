@@ -175,3 +175,23 @@ def test_only_conflicting_claude_login_cookies_are_removed(takeover):
         {"name": "sessionKey", "domain": ".claude.ai", "path": "/api"},
     ]
     takeover.context.add_cookies.assert_not_called()
+
+
+def test_chatgpt_uses_separate_persistent_profile(takeover, tmp_path, monkeypatch):
+    manager = takeover.manager
+    manager.profiles_dir = tmp_path
+    launch = Mock(return_value=takeover.session)
+    monkeypatch.setattr(takeover_browser, "launch_chromium", launch)
+    paths = []
+    for email in ("A@example.com", "b@example.com", "a@example.com"):
+        manager.start(email="", login_email=email, mode="chatgpt", session_key="")
+        paths.append(launch.call_args.kwargs["profile_dir"])
+        assert paths[-1] != manager.profile_path(email)
+        assert manager.status()["profile_email"] == email
+        assert takeover.page.goto.call_args.args == ("https://chatgpt.com/",)
+        with pytest.raises(TakeoverError, match="ChatGPT"):
+            manager.read_session_key()
+        manager.stop()
+    assert paths[0] == paths[2] != paths[1]
+    takeover.context.cookies.assert_not_called()
+    takeover.context.add_cookies.assert_not_called()

@@ -27,7 +27,8 @@ function loadSaved() {
   }
 }
 
-export function ManualLoginDialog({ open, onOpenChange, onStarted }) {
+export function ManualLoginDialog({ open, onOpenChange, onStarted, provider }) {
+  const chatgpt = provider === "chatgpt";
   const [proxies, setProxies] = useState([]);
   const [proxyId, setProxyId] = useState("");
   const [email, setEmail] = useState("");
@@ -49,9 +50,11 @@ export function ManualLoginDialog({ open, onOpenChange, onStarted }) {
   }, [open]);
 
   async function doStart() {
+    if (busy || (chatgpt && !email.trim())) return;
     setBusy(true);
     try {
       await api.takeoverManual({
+        provider,
         email: email.trim() || undefined,
         proxy_id: proxyId || undefined,
       });
@@ -79,16 +82,16 @@ export function ManualLoginDialog({ open, onOpenChange, onStarted }) {
       <AlertDialogContent className="sm:max-w-lg">
         <AlertDialogHeader>
           <AlertDialogTitle className="flex items-center gap-2">
-            <LogIn className="size-4 text-primary" /> 手动登录
+            <LogIn className="size-4 text-primary" /> {chatgpt ? "ChatGPT 接管" : "手动登录"}
           </AlertDialogTitle>
           <AlertDialogDescription>
-            打开一个未登录的 claude.ai 浏览器，你在接管画面里自己登录任意邮箱（收码、过验证都手动完成）。
-            登录成功后系统会自动取出 sessionKey 并新建账号；如果该邮箱已存在，则更新它的 sessionKey。
+            {chatgpt ? "在接管画面中登录 ChatGPT。每个邮箱使用独立的浏览器资料，再次接管时可继续使用原来的登录状态。" : <>打开一个未登录的 claude.ai 浏览器，你在接管画面里自己登录任意邮箱（收码、过验证都手动完成）。
+            登录成功后系统会自动取出 sessionKey 并新建账号；如果该邮箱已存在，则更新它的 sessionKey。</>}
           </AlertDialogDescription>
         </AlertDialogHeader>
         <div className="space-y-4 text-sm">
           <div className="space-y-1.5">
-            <Label htmlFor="manual-email">邮箱（可选）</Label>
+            <Label htmlFor="manual-email">{chatgpt ? "ChatGPT 账号邮箱" : "邮箱（可选）"}</Label>
             <Input
               id="manual-email"
               type="email"
@@ -100,7 +103,7 @@ export function ManualLoginDialog({ open, onOpenChange, onStarted }) {
               onKeyDown={(e) => e.key === "Enter" && !busy && doStart()}
             />
             <p className="text-xs text-muted-foreground">
-              填写后会预填到登录框。账号最终以 claude.ai 返回的邮箱入库，查不到时才用这里填的邮箱。
+              {chatgpt ? "请在接管画面中使用此邮箱对应的账号。" : "填写后会预填到登录框。账号最终以 claude.ai 返回的邮箱入库，查不到时才用这里填的邮箱。"}
             </p>
           </div>
           <div className="space-y-1.5">
@@ -114,13 +117,13 @@ export function ManualLoginDialog({ open, onOpenChange, onStarted }) {
               onChange={setProxyId}
             />
             <p className="text-xs text-muted-foreground">
-              浏览器经所选代理登录，取出的 sk 也会绑定该代理（之后检测 / 接管都走它）。
+              {chatgpt ? "本次接管使用所选代理。" : "浏览器经所选代理登录，取出的 sk 也会绑定该代理（之后检测 / 接管都走它）。"}
             </p>
           </div>
         </div>
         <AlertDialogFooter>
           <AlertDialogCancel disabled={busy}>取消</AlertDialogCancel>
-          <Button onClick={doStart} disabled={busy}>
+          <Button onClick={doStart} disabled={busy || (chatgpt && !email.trim())}>
             {busy ? <Spinner /> : <LogIn />} {busy ? "正在启动浏览器…" : "开始"}
           </Button>
         </AlertDialogFooter>

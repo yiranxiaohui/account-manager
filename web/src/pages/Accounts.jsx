@@ -592,7 +592,8 @@ export default function Accounts({ attach, running, navigate }) {
   const [checking, setChecking] = useState("");
   const [exportOpen, setExportOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
-  const [manualOpen, setManualOpen] = useState(false);
+  const [manualProvider, setManualProvider] = useState(null);
+  const chatgptActive = takeover.mode === "chatgpt";
   const [capturing, setCapturing] = useState(false);
   const busyRef = useRef(false);
   const [copiedEmail, setCopiedEmail] = useState("");
@@ -727,7 +728,7 @@ export default function Accounts({ attach, running, navigate }) {
 
   // 接管期间每 5 秒自动取一次 sk：手动登录成功后无需任何操作即可入库。
   useEffect(() => {
-    if (!takeover.running) return undefined;
+    if (!takeover.running || chatgptActive) return undefined;
     let inflight = false;
     const timer = setInterval(async () => {
       if (inflight || busyRef.current) return;
@@ -743,7 +744,7 @@ export default function Accounts({ attach, running, navigate }) {
       }
     }, 5000);
     return () => clearInterval(timer);
-  }, [takeover.running]);
+  }, [takeover.running, chatgptActive]);
 
   // 接管期间定时刷新状态：除了 sessionKey，还要知道浏览器是不是停在 Duo/SSO 验证页。
   // 用 3 秒轮询（比取 sk 的 5 秒快一点），让人一点确认面板就能跟上。
@@ -1255,11 +1256,15 @@ export default function Accounts({ attach, running, navigate }) {
             </Button>
             <TipButton
               variant="outline"
-              onClick={() => setManualOpen(true)}
+              onClick={() => setManualProvider("claude")}
               disabled={!!takeoverBusyTip}
               tip={takeoverBusyTip}
             >
               <LogIn /> 手动登录
+            </TipButton>
+            <TipButton variant="outline" onClick={() => setManualProvider("chatgpt")}
+              disabled={!!takeoverBusyTip} tip={takeoverBusyTip}>
+              <MonitorPlay /> ChatGPT 接管
             </TipButton>
             <Button onClick={() => setCreateOpen(true)}>
               <Plus /> 新增账号
@@ -1296,16 +1301,16 @@ export default function Accounts({ attach, running, navigate }) {
                     <span className="absolute inline-flex size-full animate-ping rounded-full bg-info opacity-60" />
                     <span className="relative inline-flex size-2 rounded-full bg-info" />
                   </span>
-                  {takeover.mode === "manual" && !takeover.email ? "手动登录中" : `正在接管：${takeover.email}`}
+                  {chatgptActive ? `正在接管 ChatGPT：${takeover.profile_email}` : takeover.mode === "manual" && !takeover.email ? "手动登录中" : `正在接管：${takeover.email}`}
                 </span>
               }
               actions={
                 <>
                   <OpenTakeoverViewer />
-                  <Button variant="outline" size="sm" onClick={captureNow} disabled={relogging || capturing}>
+                  {!chatgptActive && <Button variant="outline" size="sm" onClick={captureNow} disabled={relogging || capturing}>
                     {capturing ? <Spinner /> : <ScanSearch />}
                     {capturing ? "提取中…" : "提取 sk"}
-                  </Button>
+                  </Button>}
                   {takeover.email && (
                     <Button variant="outline" size="sm" onClick={reloginTakeover} disabled={relogging || capturing}>
                       {relogging ? <Spinner /> : <RotateCcw />}
@@ -1326,7 +1331,7 @@ export default function Accounts({ attach, running, navigate }) {
                 onOpen={() => window.open("/takeover.html", "_blank", "noopener,noreferrer")}
                 onPasscode={submitPasscode}
               />
-              {takeover.mode === "manual" && !takeover.email
+              {chatgptActive ? "在接管画面中使用 ChatGPT。再次用同一邮箱接管时会复用浏览器资料。" : takeover.mode === "manual" && !takeover.email
                 ? "在接管画面完成登录后，会自动提取 sessionKey 并新建账号。"
                 : "接管期间每 5 秒自动提取一次 sessionKey，有变化时自动入库。"}
               {!window.isSecureContext && (
@@ -1827,8 +1832,9 @@ export default function Accounts({ attach, running, navigate }) {
       <ExportDialog open={exportOpen} onOpenChange={setExportOpen} />
       <AccountCreateDialog open={createOpen} onOpenChange={setCreateOpen} onCreated={refreshLists} />
       <ManualLoginDialog
-        open={manualOpen}
-        onOpenChange={setManualOpen}
+        open={!!manualProvider}
+        provider={manualProvider}
+        onOpenChange={(open) => !open && setManualProvider(null)}
         onStarted={() => api.takeoverStatus().then(setTakeover).catch(() => {})}
       />
       <ImportDialog open={importOpen} onOpenChange={setImportOpen} onImported={refreshLists} />

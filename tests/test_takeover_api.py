@@ -485,3 +485,16 @@ def test_takeover_start_passes_notify_config(tmp_path, monkeypatch):
     assert notify["timeout_s"] == 120
     assert notify["email"] == "a@x.com"
     c.post("/api/takeover/stop")
+
+
+def test_chatgpt_manual_start_requires_email_and_selects_mode(tmp_path, monkeypatch):
+    save_config(tmp_path / "config.yaml", {"panel_password": "pw", "takeover_enabled": True})
+    client = TestClient(_client(tmp_path, monkeypatch))
+    _login(client)
+    endpoint = "/api/takeover/manual"
+    assert client.post(endpoint, json={"provider": "chatgpt"}).status_code == 400
+    response = client.post(endpoint, json={"provider": "chatgpt", "email": "A@example.com"})
+    assert response.status_code == 200
+    assert response.json()["mode"] == "chatgpt"
+    assert response.json()["login_email"] == "a@example.com"
+    assert client.post(endpoint, json={}).status_code == 409

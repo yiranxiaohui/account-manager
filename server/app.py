@@ -768,6 +768,12 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
         email = email.strip().lower()
         if email and not sk_import.EMAIL_RE.fullmatch(email):
             raise HTTPException(status_code=400, detail="邮箱格式不正确")
+        provider = body.get("provider", "claude")
+        if provider not in ("chatgpt", "claude"):
+            raise HTTPException(status_code=400, detail="不支持的接管平台")
+        if provider == "chatgpt" and not email:
+            raise HTTPException(status_code=400, detail="请输入 ChatGPT 账号邮箱")
+        mode = "chatgpt" if provider == "chatgpt" else "manual"
         proxy_id = body.get("proxy_id") or None
         if proxy_id is not None and not isinstance(proxy_id, str):
             raise HTTPException(status_code=400, detail="proxy_id 必须是字符串")
@@ -779,7 +785,7 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
                 session_key="",
                 proxy=proxy,
                 idle_timeout_s=cfg.takeover_idle_timeout_min * 60,
-                mode="manual",
+                mode=mode,
                 login_email=email,
                 notify=_external_auth_notify(cfg, email),
             )
@@ -787,7 +793,7 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
             raise HTTPException(status_code=409, detail="已有接管会话，请先结束")
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=500, detail=f"启动手动登录失败：{exc}")
-        return {**info, "mode": "manual", "login_email": email}
+        return {**info, "mode": mode, "login_email": email}
 
     capture_lock = asyncio.Lock()
 
