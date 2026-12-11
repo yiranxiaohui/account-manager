@@ -142,6 +142,35 @@ def test_manual_takeover_does_not_wait_for_domcontentloaded(monkeypatch):
     handle.close()
 
 
+def test_google_takeover_opens_google_login(monkeypatch):
+    seen = {}
+
+    class Session:
+        def __init__(self):
+            self.browser = self
+            self.context = self
+            self.pages = []
+
+        def new_page(self):
+            return self
+
+        def goto(self, url, **kwargs):
+            seen["url"] = url
+            seen["goto"] = kwargs
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(takeover_browser, "launch_chromium", lambda **kw: Session())
+
+    handle = takeover_browser.open_takeover_browser(
+        session_key="", proxy="", display=":100", login_email="a@example.com", provider="google",
+    )
+    assert seen["url"] == "https://accounts.google.com/"
+    assert seen["goto"]["wait_until"] == takeover_browser.TAKEOVER_NAV_WAIT_UNTIL
+    handle.close()
+
+
 def test_registration_and_takeover_deny_lists(monkeypatch):
     seen = []
 

@@ -29,6 +29,7 @@ SELKIES_BIN_ENV = "ACCOUNT_MANAGER_SELKIES_BIN"
 # 启动后先经 RandR 缩到正常桌面，再启动浏览器；客户端仍可扩大到此上限。
 XVFB_SCREEN = "8192x4096x24"
 PROFILE_DISCARD_MARKER = ".discard-profile"
+PERSISTENT_BROWSER_PROVIDERS = frozenset({"chatgpt", "google"})
 # Selkies 启动要加载 Python 依赖和编码器，慢机器上需要多等一会儿。
 SELKIES_READY_TIMEOUT_S = 30.0
 
@@ -204,7 +205,8 @@ class TakeoverManager:
                 "email": self._email,
                 "started_at": self._started_at,
                 "mode": self._mode,
-                **({"profile_email": self._login_email} if self._mode == "chatgpt" else {}),
+                **({"profile_email": self._login_email}
+                   if self._mode in PERSISTENT_BROWSER_PROVIDERS else {}),
                 "external_auth": self._external_auth,
             }
 
@@ -219,7 +221,7 @@ class TakeoverManager:
             if not self._active or self._browser is None or self._browser_executor is None:
                 self._external_auth = None
                 return None
-            if self._mode == "chatgpt":
+            if self._mode in PERSISTENT_BROWSER_PROVIDERS:
                 return None
             snapshot = getattr(self._browser, "external_auth_snapshot", None)
             cached = snapshot() if callable(snapshot) else None
@@ -315,10 +317,11 @@ class TakeoverManager:
                 self._browser_executor = ThreadPoolExecutor(
                     max_workers=1, thread_name_prefix="takeover-browser",
                 )
-                if mode == "chatgpt":
-                    self._profile_dir = self.profile_path(login_email, provider="chatgpt")
+                if mode in PERSISTENT_BROWSER_PROVIDERS:
+                    self._profile_dir = self.profile_path(login_email, provider=mode)
                     if self._profile_dir is None or not login_email:
-                        raise TakeoverError("ChatGPT 接管需要邮箱和浏览器资料目录")
+                        label = "ChatGPT" if mode == "chatgpt" else "Google"
+                        raise TakeoverError(f"{label} 接管需要邮箱和浏览器资料目录")
                 elif mode == "account" and email:
                     self._profile_dir = self.profile_path(email)
                     self._profile_email = email
@@ -333,7 +336,7 @@ class TakeoverManager:
                     proxy=proxy,
                     display=self.display,
                     login_email=login_email,
-                    **({"provider": "chatgpt"} if mode == "chatgpt" else {}),
+                    **({"provider": mode} if mode in PERSISTENT_BROWSER_PROVIDERS else {}),
                     **({"profile_dir": self._profile_dir} if self._profile_dir is not None else {}),
                     **({"on_stage": on_stage} if on_stage else {}),
                     **({"notify": notify} if notify else {}),
@@ -393,8 +396,9 @@ class TakeoverManager:
         with self._lock:
             if not self._active or self._browser is None or self._browser_executor is None:
                 raise TakeoverError("当前没有活动的接管会话")
-            if self._mode == "chatgpt":
-                raise TakeoverError("请在接管画面中登录 ChatGPT")
+            if self._mode in PERSISTENT_BROWSER_PROVIDERS:
+                label = "ChatGPT" if self._mode == "chatgpt" else "Google"
+                raise TakeoverError(f"请在接管画面中登录 {label}")
             relogin = getattr(self._browser, "relogin", None)
             if not callable(relogin):
                 raise TakeoverError("当前接管浏览器不支持重新登录")
@@ -416,8 +420,9 @@ class TakeoverManager:
         with self._lock:
             if not self._active or self._browser is None or self._browser_executor is None:
                 raise TakeoverError("当前没有活动的接管会话")
-            if self._mode == "chatgpt":
-                raise TakeoverError("ChatGPT 接管不支持提取 Claude sessionKey")
+            if self._mode in PERSISTENT_BROWSER_PROVIDERS:
+                label = "ChatGPT" if self._mode == "chatgpt" else "Google"
+                raise TakeoverError(f"{label} 接管不支持提取 Claude sessionKey")
             reader = getattr(self._browser, "session_key", None)
             if not callable(reader):
                 raise TakeoverError("当前接管浏览器不支持读取 sessionKey")
@@ -442,7 +447,7 @@ class TakeoverManager:
         if self.profiles_dir is None:
             return None
         key = hashlib.sha256(email.strip().lower().encode("utf-8")).hexdigest()
-        base = self.profiles_dir / "chatgpt" if provider == "chatgpt" else self.profiles_dir
+        base = self.profiles_dir / provider if provider in PERSISTENT_BROWSER_PROVIDERS else self.profiles_dir
         return base / key
 
     def check_profiles_idle(self, emails) -> None:

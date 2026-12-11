@@ -594,6 +594,8 @@ export default function Accounts({ attach, running, navigate }) {
   const [importOpen, setImportOpen] = useState(false);
   const [manualOpen, setManualOpen] = useState(false);
   const chatgptActive = takeover.mode === "chatgpt";
+  const profileProviderActive = chatgptActive || takeover.mode === "google";
+  const profileProviderLabel = takeover.mode === "google" ? "Google" : "ChatGPT";
   const [capturing, setCapturing] = useState(false);
   const busyRef = useRef(false);
   const [copiedEmail, setCopiedEmail] = useState("");
@@ -728,7 +730,7 @@ export default function Accounts({ attach, running, navigate }) {
 
   // 接管期间每 5 秒自动取一次 sk：手动登录成功后无需任何操作即可入库。
   useEffect(() => {
-    if (!takeover.running || chatgptActive) return undefined;
+    if (!takeover.running || profileProviderActive) return undefined;
     let inflight = false;
     const timer = setInterval(async () => {
       if (inflight || busyRef.current) return;
@@ -744,7 +746,7 @@ export default function Accounts({ attach, running, navigate }) {
       }
     }, 5000);
     return () => clearInterval(timer);
-  }, [takeover.running, chatgptActive]);
+  }, [takeover.running, profileProviderActive]);
 
   // 接管期间定时刷新状态：除了 sessionKey，还要知道浏览器是不是停在 Duo/SSO 验证页。
   // 用 3 秒轮询（比取 sk 的 5 秒快一点），让人一点确认面板就能跟上。
@@ -1071,7 +1073,7 @@ export default function Accounts({ attach, running, navigate }) {
     busyRef.current = true;
     try {
       // 结束前最后取一次，避免刚登录完还没轮询到就把浏览器关了。
-      if (!chatgptActive) await captureOnce(false).catch(() => {});
+      if (!profileProviderActive) await captureOnce(false).catch(() => {});
       await api.takeoverStop();
       setTakeover({ running: false, email: null });
     } catch {
@@ -1297,13 +1299,13 @@ export default function Accounts({ attach, running, navigate }) {
                     <span className="absolute inline-flex size-full animate-ping rounded-full bg-info opacity-60" />
                     <span className="relative inline-flex size-2 rounded-full bg-info" />
                   </span>
-                  {chatgptActive ? `正在接管 ChatGPT：${takeover.profile_email}` : takeover.mode === "manual" && !takeover.email ? "手动登录中" : `正在接管：${takeover.email}`}
+                  {profileProviderActive ? `正在接管 ${profileProviderLabel}：${takeover.profile_email}` : takeover.mode === "manual" && !takeover.email ? "手动登录中" : `正在接管：${takeover.email}`}
                 </span>
               }
               actions={
                 <>
                   <OpenTakeoverViewer />
-                  {!chatgptActive && <Button variant="outline" size="sm" onClick={captureNow} disabled={relogging || capturing}>
+                  {!profileProviderActive && <Button variant="outline" size="sm" onClick={captureNow} disabled={relogging || capturing}>
                     {capturing ? <Spinner /> : <ScanSearch />}
                     {capturing ? "提取中…" : "提取 sk"}
                   </Button>}
@@ -1327,7 +1329,7 @@ export default function Accounts({ attach, running, navigate }) {
                 onOpen={() => window.open("/takeover.html", "_blank", "noopener,noreferrer")}
                 onPasscode={submitPasscode}
               />
-              {chatgptActive ? "在接管画面中使用 ChatGPT。再次用同一邮箱接管时会复用浏览器资料。" : takeover.mode === "manual" && !takeover.email
+              {profileProviderActive ? `在接管画面中使用 ${profileProviderLabel}。再次用同一邮箱接管时会复用浏览器资料。` : takeover.mode === "manual" && !takeover.email
                 ? "在接管画面完成登录后，会自动提取 sessionKey 并新建账号。"
                 : "接管期间每 5 秒自动提取一次 sessionKey，有变化时自动入库。"}
               {!window.isSecureContext && (

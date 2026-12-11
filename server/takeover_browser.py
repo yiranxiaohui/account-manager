@@ -50,6 +50,10 @@ from account_manager.notify import send_async
 DEFAULT_TAKEOVER_MAX_UPSTREAM = 16
 # 浏览器连接池最少 6 条，槽位再少就留不出余量。
 MIN_SAFE_TAKEOVER_MAX_UPSTREAM = 8
+PERSISTENT_BROWSER_URLS = {
+    "chatgpt": "https://chatgpt.com/",
+    "google": "https://accounts.google.com/",
+}
 
 
 # 接管页导航只等到 commit（收到首个响应），不等 DOMContentLoaded。
@@ -426,8 +430,8 @@ def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = "
         # 持久化上下文启动时自带一个空白标签页，直接复用，接管画面里不留多余空页。
         context = session.context
         page = context.pages[0] if context.pages else context.new_page()
-        if provider == "chatgpt":
-            _open_takeover_page(page, "https://chatgpt.com/")
+        if provider in PERSISTENT_BROWSER_URLS:
+            _open_takeover_page(page, PERSISTENT_BROWSER_URLS[provider])
             return _BrowserHandle(session, relay, page, notify=notify)
         if not session_key:
             if _open_takeover_page(page, LOGIN_URL):

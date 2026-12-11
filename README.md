@@ -88,10 +88,15 @@ docker compose up -d
 - **画面分辨率跟随浏览器窗口**：调整窗口或全屏时，虚拟屏会实时调到同样大小，接管浏览器随之铺满，
   不缩放、不留黑边，鼠标坐标始终准确。首次打开网页前先通过 RandR 将桌面设为 `1280×900`，
   网页不会因画面尚未连接而读到 `8192×4096` 的初始化尺寸；后续仍可扩大到 Xvfb 的原有上限。
+- **手动登录平台**：账号页的「手动登录」可以选择 Claude、ChatGPT 或 Google。Claude 模式
+  打开 claude.ai 登录页，登录完成后自动提取 sessionKey 并新建或更新 Claude 账号；ChatGPT
+  和 Google 模式分别打开对应的登录页，不读取 Claude sessionKey。
 - **每个账号独立保留浏览器资料**：普通接管使用 `data/browser-profiles/<邮箱 SHA-256>/`，
   重开后保留持久 Cookie、Local Storage、IndexedDB 等站点数据。启动时复用与数据库一致的
   `sessionKey`，保留其有效期、SameSite 等属性；仅清理 claude.ai 下的冲突值，缺少根路径
   登录 Cookie 时才补入数据库凭据。会话 Cookie 关闭后可能消失，此时也会自动补入。
+  ChatGPT 与 Google 手动登录使用 `data/browser-profiles/chatgpt/` 和
+  `data/browser-profiles/google/` 下按邮箱隔离的资料目录，结束接管后仍保留登录状态；Claude
   手动登录继续使用空白临时资料，结束后清理。资料目录权限为 `0700`，包含登录凭据，
   应随 `data/` 一起备份。账号改名时迁移资料，删除时一并清理；正在接管的账号须先结束接管。
   如果接管期间取到了另一账号的凭据，或结束时发现尚未确认的新凭据，该次资料会在浏览器关闭后丢弃，
@@ -143,17 +148,20 @@ docker compose up -d
 
 ### 手动登录任意邮箱（自动取 sk 建号）
 
-账号页右上角的「手动登录…」会开一个**未登录**的接管浏览器并直接打开 claude.ai 登录页：
+账号页右上角的「手动登录…」会先选择平台，再开一个**未登录**的接管浏览器。Claude 模式打开
+claude.ai 登录页并自动取 sk 建号，ChatGPT 和 Google 模式分别打开对应的登录页并保留按邮箱
+隔离的浏览器资料，用于继续使用已登录的网页账号：
 
-- 可选填邮箱（会预填进登录框，不自动提交）和代理池里的代理；浏览器经该代理登录，
-  取到的 sk 也绑定该代理。
-- 在接管画面里自己完成登录（收码、过 hCaptcha 都手动）。接管期间面板每 5 秒读取一次
+- Claude 模式可选填邮箱（会预填进登录框，不自动提交）和代理池里的代理；浏览器经该代理登录，
+  取到的 sk 也绑定该代理。ChatGPT 和 Google 模式要求填写对应账号邮箱，并使用所选代理。
+- Claude 模式可在接管画面里自己完成登录（收码、过 hCaptcha 都手动）。接管期间面板每 5 秒读取一次
   浏览器的 `sessionKey` Cookie，也可点「提取 sk」立即读取；点「结束接管」前也会再取一次。
 - 读到新的 sk 会先做存活检测并向 claude.ai 查询账号邮箱：已失效的不入库；否则以查到的邮箱
   新建账号（邮箱已存在则更新其 sessionKey），查不到时用填写的邮箱，都没有时用
   `sk-…@sk-import.local` 占位标识。实际登录邮箱与填写的不同时会提示。
 - 入库后接管会话即归属该账号，可继续使用「重新自动登录」等功能。
 - 普通接管里手动重新登录后，新的 sk 同样会被自动取出并回写。
+- ChatGPT 和 Google 模式不读取或保存 Claude `sessionKey`，结束后重新用同一邮箱启动会复用原浏览器资料。
 
 ## Android 模拟器（每个账号一台，走账号代理）
 
@@ -214,7 +222,8 @@ bootloader / 自签 vbmeta 的完整链路之前，这个开关更适合做镜�
   `ANDROID_EMULATOR_RAM_MB` 可调，默认 4 核 / 2048 MB 客户机内存）。
 - 假 DNS 默认监听 `127.0.53.1:53`（模拟器的 `-dns-server` 只能写 IP、端口固定 53），需要面板以 root
   运行（容器默认如此）；地址可用 `ANDROID_DNS_HOST` 改。
-- 对应接口：`POST /api/takeover/manual`（`{email?, proxy_id?}`）、`POST /api/takeover/capture`。
+- 对应接口：`POST /api/takeover/manual`（`{provider?, email?, proxy_id?}`，`provider` 支持
+  `claude`、`chatgpt`、`google`）、`POST /api/takeover/capture`。
 
 ## Claude OAuth 授权（sessionKey → access_token / refresh_token）
 
@@ -438,7 +447,8 @@ uv run main.py --login-timeout 0
 **注册与接管使用正式版 Google Chrome Stable（Playwright `channel="chrome"`）。**
 Docker 镜像安装 Google 官方的稳定版软件包，不再包含 Chrome for Testing；浏览器版本
 固定在发布镜像内，运行期间不会自动更新。CLI 也可直接使用系统中已安装的 Chrome Stable。
-现有账号的独立浏览器资料继续保留，手动登录仍使用临时资料。
+现有账号的独立浏览器资料继续保留，Claude 手动登录仍使用临时资料；ChatGPT 和 Google 手动登录
+使用各自的持久化资料目录。
 启动时去掉了 `--enable-automation`（否则 `navigator.webdriver=true`）和 Blink 自动化特征，
 配了代理时浏览器时区按代理出口 IP 对齐，并禁止 WebRTC 走代理以外的 UDP（防真实 IP 泄漏）。
 WebRTC 使用 Chromium 的 `--webrtc-ip-handling-policy=disable_non_proxied_udp`；

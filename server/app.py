@@ -812,11 +812,12 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
         if email and not sk_import.EMAIL_RE.fullmatch(email):
             raise HTTPException(status_code=400, detail="邮箱格式不正确")
         provider = body.get("provider", "claude")
-        if provider not in ("chatgpt", "claude"):
+        if provider not in ("chatgpt", "google", "claude"):
             raise HTTPException(status_code=400, detail="不支持的接管平台")
-        if provider == "chatgpt" and not email:
-            raise HTTPException(status_code=400, detail="请输入 ChatGPT 账号邮箱")
-        mode = "chatgpt" if provider == "chatgpt" else "manual"
+        provider_labels = {"chatgpt": "ChatGPT", "google": "Google"}
+        if provider in provider_labels and not email:
+            raise HTTPException(status_code=400, detail=f"请输入 {provider_labels[provider]} 账号邮箱")
+        mode = provider if provider in provider_labels else "manual"
         proxy_id = body.get("proxy_id") or None
         if proxy_id is not None and not isinstance(proxy_id, str):
             raise HTTPException(status_code=400, detail="proxy_id 必须是字符串")

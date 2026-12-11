@@ -195,3 +195,22 @@ def test_chatgpt_uses_separate_persistent_profile(takeover, tmp_path, monkeypatc
     assert paths[0] == paths[2] != paths[1]
     takeover.context.cookies.assert_not_called()
     takeover.context.add_cookies.assert_not_called()
+
+
+def test_google_uses_separate_persistent_profile(takeover, tmp_path, monkeypatch):
+    manager = takeover.manager
+    manager.profiles_dir = tmp_path
+    launch = Mock(return_value=takeover.session)
+    monkeypatch.setattr(takeover_browser, "launch_chromium", launch)
+
+    manager.start(email="", login_email="A@example.com", mode="google", session_key="")
+    try:
+        profile = launch.call_args.kwargs["profile_dir"]
+        assert profile == manager.profile_path("a@example.com", provider="google")
+        assert profile != manager.profile_path("a@example.com")
+        assert manager.status()["profile_email"] == "A@example.com"
+        assert takeover.page.goto.call_args.args == ("https://accounts.google.com/",)
+        with pytest.raises(TakeoverError, match="Google"):
+            manager.read_session_key()
+    finally:
+        manager.stop()
