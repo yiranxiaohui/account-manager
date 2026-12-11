@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Spinner } from "@/components/ui/spinner";
+import { OptionSelect } from "@/components/option-select";
 import { ProxySelect } from "@/components/proxy-select";
 import {
   AlertDialog,
@@ -27,7 +28,8 @@ function loadSaved() {
   }
 }
 
-export function ManualLoginDialog({ open, onOpenChange, onStarted, provider }) {
+export function ManualLoginDialog({ open, onOpenChange, onStarted }) {
+  const [provider, setProvider] = useState("claude");
   const chatgpt = provider === "chatgpt";
   const [proxies, setProxies] = useState([]);
   const [proxyId, setProxyId] = useState("");
@@ -82,7 +84,7 @@ export function ManualLoginDialog({ open, onOpenChange, onStarted, provider }) {
       <AlertDialogContent className="sm:max-w-lg">
         <AlertDialogHeader>
           <AlertDialogTitle className="flex items-center gap-2">
-            <LogIn className="size-4 text-primary" /> {chatgpt ? "ChatGPT 接管" : "手动登录"}
+            <LogIn className="size-4 text-primary" /> 手动登录
           </AlertDialogTitle>
           <AlertDialogDescription>
             {chatgpt ? "在接管画面中登录 ChatGPT。每个邮箱使用独立的浏览器资料，再次接管时可继续使用原来的登录状态。" : <>打开一个未登录的 claude.ai 浏览器，你在接管画面里自己登录任意邮箱（收码、过验证都手动完成）。
@@ -90,6 +92,19 @@ export function ManualLoginDialog({ open, onOpenChange, onStarted, provider }) {
           </AlertDialogDescription>
         </AlertDialogHeader>
         <div className="space-y-4 text-sm">
+          <div className="space-y-1.5">
+            <Label htmlFor="manual-provider">账号平台</Label>
+            <OptionSelect
+              id="manual-provider"
+              value={provider}
+              onValueChange={setProvider}
+              disabled={busy}
+              options={[
+                { value: "claude", label: "Claude 账号" },
+                { value: "chatgpt", label: "ChatGPT 账号" },
+              ]}
+            />
+          </div>
           <div className="space-y-1.5">
             <Label htmlFor="manual-email">{chatgpt ? "ChatGPT 账号邮箱" : "邮箱（可选）"}</Label>
             <Input

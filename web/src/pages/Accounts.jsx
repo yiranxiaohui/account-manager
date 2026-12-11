@@ -592,7 +592,7 @@ export default function Accounts({ attach, running, navigate }) {
   const [checking, setChecking] = useState("");
   const [exportOpen, setExportOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
-  const [manualProvider, setManualProvider] = useState(null);
+  const [manualOpen, setManualOpen] = useState(false);
   const chatgptActive = takeover.mode === "chatgpt";
   const [capturing, setCapturing] = useState(false);
   const busyRef = useRef(false);
@@ -1071,7 +1071,7 @@ export default function Accounts({ attach, running, navigate }) {
     busyRef.current = true;
     try {
       // 结束前最后取一次，避免刚登录完还没轮询到就把浏览器关了。
-      await captureOnce(false).catch(() => {});
+      if (!chatgptActive) await captureOnce(false).catch(() => {});
       await api.takeoverStop();
       setTakeover({ running: false, email: null });
     } catch {
@@ -1256,15 +1256,11 @@ export default function Accounts({ attach, running, navigate }) {
             </Button>
             <TipButton
               variant="outline"
-              onClick={() => setManualProvider("claude")}
+              onClick={() => setManualOpen(true)}
               disabled={!!takeoverBusyTip}
               tip={takeoverBusyTip}
             >
               <LogIn /> 手动登录
-            </TipButton>
-            <TipButton variant="outline" onClick={() => setManualProvider("chatgpt")}
-              disabled={!!takeoverBusyTip} tip={takeoverBusyTip}>
-              <MonitorPlay /> ChatGPT 接管
             </TipButton>
             <Button onClick={() => setCreateOpen(true)}>
               <Plus /> 新增账号
@@ -1832,9 +1828,8 @@ export default function Accounts({ attach, running, navigate }) {
       <ExportDialog open={exportOpen} onOpenChange={setExportOpen} />
       <AccountCreateDialog open={createOpen} onOpenChange={setCreateOpen} onCreated={refreshLists} />
       <ManualLoginDialog
-        open={!!manualProvider}
-        provider={manualProvider}
-        onOpenChange={(open) => !open && setManualProvider(null)}
+        open={manualOpen}
+        onOpenChange={setManualOpen}
         onStarted={() => api.takeoverStatus().then(setTakeover).catch(() => {})}
       />
       <ImportDialog open={importOpen} onOpenChange={setImportOpen} onImported={refreshLists} />
