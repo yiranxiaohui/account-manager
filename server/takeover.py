@@ -1,13 +1,12 @@
-"""接管会话：注入 sessionKey 的已登录 claude.ai 浏览器 + Selkies，供网页接管。
+"""接管会话：按账号复用 Chrome 资料，通过 Selkies 将浏览器画面推给网页。
 
 与注册流程（server/runner.py）平级、各用各的屏：注册自管 :110 起的 Xvfb
 （account_manager/display.py），接管自管 :100 的 Xvfb，再由 Selkies 把这块屏以
 H.264 视频流经 WebSocket 推给网页客户端。Selkies 按网页窗口实时调整屏幕分辨率，
 支持双向剪贴板，客户端断线自动重连。单例：同一时刻只允许一个接管会话。
 
-两种模式：``account`` 注入已有账号的 sessionKey 打开已登录页面；``manual``
-不注入 Cookie、直接打开登录页，由用户在接管画面里手动登录任意邮箱，之后
-面板轮询 ``read_session_key`` 把新 Cookie 取出入库。Selkies 只绑 localhost，不对外暴露端口，
+手动登录与列表接管共用资料目录。只有 Claude 支持额外的 sessionKey 同步。
+Selkies 只绑 localhost，不对外暴露端口，
 由同容器 Nginx 反代，并通过 FastAPI auth_request 复用面板鉴权。
 """
 from __future__ import annotations
@@ -29,7 +28,8 @@ SELKIES_BIN_ENV = "ACCOUNT_MANAGER_SELKIES_BIN"
 # 启动后先经 RandR 缩到正常桌面，再启动浏览器；客户端仍可扩大到此上限。
 XVFB_SCREEN = "8192x4096x24"
 PROFILE_DISCARD_MARKER = ".discard-profile"
-PERSISTENT_BROWSER_PROVIDERS = frozenset({"chatgpt", "google"})
+BROWSER_PROVIDERS = ("claude", "chatgpt", "google")
+PROFILE_ONLY_PROVIDERS = BROWSER_PROVIDERS[1:]
 # Selkies 启动要加载 Python 依赖和编码器，慢机器上需要多等一会儿。
 SELKIES_READY_TIMEOUT_S = 30.0
 
@@ -171,6 +171,7 @@ class TakeoverManager:
         self.profiles_dir = Path(profiles_dir) if profiles_dir is not None else None
         self._profile_email = None
         self._profile_dir = None
+        self._staged_profile = False
         self.display = display
         self.web_port = web_port
         self._lock = threading.RLock()
@@ -206,7 +207,7 @@ class TakeoverManager:
                 "started_at": self._started_at,
                 "mode": self._mode,
                 **({"profile_email": self._login_email}
-                   if self._mode in PERSISTENT_BROWSER_PROVIDERS else {}),
+                   if self._mode in PROFILE_ONLY_PROVIDERS else {}),
                 "external_auth": self._external_auth,
             }
 
@@ -221,7 +222,7 @@ class TakeoverManager:
             if not self._active or self._browser is None or self._browser_executor is None:
                 self._external_auth = None
                 return None
-            if self._mode in PERSISTENT_BROWSER_PROVIDERS:
+            if self._mode in PROFILE_ONLY_PROVIDERS:
                 return None
             snapshot = getattr(self._browser, "external_auth_snapshot", None)
             cached = snapshot() if callable(snapshot) else None
@@ -317,14 +318,19 @@ class TakeoverManager:
                 self._browser_executor = ThreadPoolExecutor(
                     max_workers=1, thread_name_prefix="takeover-browser",
                 )
-                if mode in PERSISTENT_BROWSER_PROVIDERS:
-                    self._profile_dir = self.profile_path(login_email, provider=mode)
-                    if self._profile_dir is None or not login_email:
-                        label = "ChatGPT" if mode == "chatgpt" else "Google"
-                        raise TakeoverError(f"{label} 接管需要邮箱和浏览器资料目录")
-                elif mode == "account" and email:
-                    self._profile_dir = self.profile_path(email)
-                    self._profile_email = email
+                provider = mode if mode in PROFILE_ONLY_PROVIDERS else "claude"
+                self._profile_email = email or login_email or None
+                if mode in PROFILE_ONLY_PROVIDERS and (not self._profile_email or not self.profiles_dir):
+                    raise TakeoverError("接管需要邮箱和浏览器资料目录")
+                if self.profiles_dir is not None:
+                    self.profiles_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+                    self.profiles_dir.chmod(0o700)
+                    if self._profile_email:
+                        self._profile_dir = self.profile_path(self._profile_email, provider=provider)
+                    elif mode == "manual":
+                        # 兼容未提供邮箱的旧客户端，关窗后才可迁移 Chrome 正在写入的目录。
+                        self._profile_dir = Path(tempfile.mkdtemp(prefix=".manual-", dir=self.profiles_dir))
+                        self._staged_profile = True
                 if self._profile_dir is not None:
                     self._profile_dir.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
                     self._profile_dir.parent.chmod(0o700)
@@ -336,7 +342,7 @@ class TakeoverManager:
                     proxy=proxy,
                     display=self.display,
                     login_email=login_email,
-                    **({"provider": mode} if mode in PERSISTENT_BROWSER_PROVIDERS else {}),
+                    **({"provider": mode} if mode in PROFILE_ONLY_PROVIDERS else {}),
                     **({"profile_dir": self._profile_dir} if self._profile_dir is not None else {}),
                     **({"on_stage": on_stage} if on_stage else {}),
                     **({"notify": notify} if notify else {}),
@@ -396,7 +402,7 @@ class TakeoverManager:
         with self._lock:
             if not self._active or self._browser is None or self._browser_executor is None:
                 raise TakeoverError("当前没有活动的接管会话")
-            if self._mode in PERSISTENT_BROWSER_PROVIDERS:
+            if self._mode in PROFILE_ONLY_PROVIDERS:
                 label = "ChatGPT" if self._mode == "chatgpt" else "Google"
                 raise TakeoverError(f"请在接管画面中登录 {label}")
             relogin = getattr(self._browser, "relogin", None)
@@ -420,7 +426,7 @@ class TakeoverManager:
         with self._lock:
             if not self._active or self._browser is None or self._browser_executor is None:
                 raise TakeoverError("当前没有活动的接管会话")
-            if self._mode in PERSISTENT_BROWSER_PROVIDERS:
+            if self._mode in PROFILE_ONLY_PROVIDERS:
                 label = "ChatGPT" if self._mode == "chatgpt" else "Google"
                 raise TakeoverError(f"{label} 接管不支持提取 Claude sessionKey")
             reader = getattr(self._browser, "session_key", None)
@@ -436,7 +442,10 @@ class TakeoverManager:
         with self._lock:
             if not self._active:
                 return
-            if self._profile_email and email.strip().lower() != self._profile_email.strip().lower():
+            if self._staged_profile and not self._profile_email:
+                self._profile_email = email
+            elif (self._profile_dir and self._profile_email
+                  and email.strip().lower() != self._profile_email.strip().lower()):
                 # 在 A 的接管中登录 B 后，不能把 B 的站点状态留给下次 A 接管。
                 # 标记落盘，异常退出后也不会再次复用混合了两个账号的资料。
                 (self._profile_dir / PROFILE_DISCARD_MARKER).touch(mode=0o600)
@@ -447,8 +456,13 @@ class TakeoverManager:
         if self.profiles_dir is None:
             return None
         key = hashlib.sha256(email.strip().lower().encode("utf-8")).hexdigest()
-        base = self.profiles_dir / provider if provider in PERSISTENT_BROWSER_PROVIDERS else self.profiles_dir
+        base = self.profiles_dir / provider if provider in PROFILE_ONLY_PROVIDERS else self.profiles_dir
         return base / key
+
+    def available_profiles(self, email: str) -> list[str]:
+        return [provider for provider in BROWSER_PROVIDERS
+                if (path := self.profile_path(email, provider=provider)) and path.is_dir()
+                and not (path / PROFILE_DISCARD_MARKER).exists()]
 
     def check_profiles_idle(self, emails) -> None:
         with self._lock:
@@ -460,19 +474,33 @@ class TakeoverManager:
     def delete_profile(self, email: str) -> None:
         with self._lock:
             self.check_profiles_idle([email])
-            path = self.profile_path(email)
-            if path is not None and path.exists():
-                shutil.rmtree(path)
+            for provider in BROWSER_PROVIDERS:
+                path = self.profile_path(email, provider=provider)
+                if path is not None and path.exists():
+                    shutil.rmtree(path)
 
     def rename_profile(self, old_email: str, new_email: str) -> None:
         with self._lock:
             self.check_profiles_idle([old_email, new_email])
-            old, new = self.profile_path(old_email), self.profile_path(new_email)
-            if old is None or old == new or not old.exists():
-                return
-            if new.exists():
-                raise FileExistsError("目标邮箱已有浏览器资料，不能覆盖")
-            old.rename(new)
+            moves = []
+            for provider in BROWSER_PROVIDERS:
+                old = self.profile_path(old_email, provider=provider)
+                new = self.profile_path(new_email, provider=provider)
+                if old is None or old == new:
+                    continue
+                if new.exists():
+                    raise FileExistsError("目标邮箱已有浏览器资料，不能覆盖")
+                if old.exists():
+                    moves.append((old, new))
+            moved = []
+            try:
+                for old, new in moves:
+                    old.rename(new)
+                    moved.append((old, new))
+            except OSError:
+                for old, new in reversed(moved):
+                    new.rename(old)
+                raise
 
     def mark_rejected(self, session_key: str) -> None:
         """记下检测为失效的 sk，轮询时不再重复检测同一个值。"""
@@ -521,14 +549,16 @@ class TakeoverManager:
                 console.log(f"停止接管窗口自适应失败：{exc}")
         browser = self._browser
         browser_executor = self._browser_executor
-        if self._active and self._mode == "account" and self._profile_dir is not None and browser_executor is not None:
+        profile_dir = self._profile_dir
+        if (self._active and self._mode in ("account", "manual") and self._saved_key
+                and profile_dir is not None and browser_executor is not None):
             reader = getattr(browser, "session_key", None)
             if callable(reader):
                 try:
                     current_key = browser_executor.submit(reader).result()
                     if current_key and current_key != self._saved_key:
                         # 关窗前切了账号但面板尚未完成取 sk，也不能保留未知归属的资料。
-                        (self._profile_dir / PROFILE_DISCARD_MARKER).touch(mode=0o600)
+                        (profile_dir / PROFILE_DISCARD_MARKER).touch(mode=0o600)
                 except Exception as exc:  # noqa: BLE001
                     console.log(f"结束接管时无法核对浏览器会话：{type(exc).__name__}")
         self._browser = None
@@ -543,13 +573,22 @@ class TakeoverManager:
                 console.log(f"关闭接管浏览器失败：{exc}")
         if browser_executor is not None:
             browser_executor.shutdown(wait=True, cancel_futures=True)
-        if self._profile_dir is not None and (self._profile_dir / PROFILE_DISCARD_MARKER).exists():
+        if profile_dir is not None:
             try:
-                shutil.rmtree(self._profile_dir)
+                if (profile_dir / PROFILE_DISCARD_MARKER).exists():
+                    shutil.rmtree(profile_dir)
+                elif self._staged_profile:
+                    target = self.profile_path(self._profile_email) if self._profile_email else None
+                    if target and not target.exists():
+                        profile_dir.rename(target)
+                    else:
+                        # 未关联的临时目录不能覆盖目标账号原有资料。
+                        shutil.rmtree(profile_dir)
             except OSError as exc:
-                console.log(f"清理已切换账号的浏览器资料失败，下次启动会重试：{exc}")
+                console.log(f"结束接管时处理浏览器资料失败：{exc}")
         self._profile_dir = None
         self._profile_email = None
+        self._staged_profile = False
         # 先停推流再关屏，免得 Selkies 在屏幕消失后报一串采集错误。
         if self._selkies is not None:
             _terminate(self._selkies)

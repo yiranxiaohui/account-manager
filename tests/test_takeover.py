@@ -164,7 +164,7 @@ def test_display_initialization_failure_never_opens_browser():
     assert m.launcher.spawned[0].terminated
 
 
-def test_account_profiles_reused_isolated_and_manual_login_temporary(tmp_path):
+def test_account_profiles_reused_isolated_and_manual_login_persists(tmp_path):
     calls = []
 
     def launch(**kwargs):
@@ -182,10 +182,41 @@ def test_account_profiles_reused_isolated_and_manual_login_temporary(tmp_path):
         m.stop()
     a = calls[0]["profile_dir"]
     assert a == calls[2]["profile_dir"] != calls[1]["profile_dir"]
-    assert "profile_dir" not in calls[3]
+    assert calls[3]["profile_dir"] == a
     assert (a / "stored-cookie").read_text() == "retained"
     assert m.profile_path(" A@X.COM ") == a
     assert m.profile_path("../../escape").parent == tmp_path / "profiles"
+
+
+def test_manual_profile_without_email_is_adopted_after_capture(tmp_path):
+    calls = []
+
+    def launch(**kwargs):
+        calls.append(kwargs)
+        path = kwargs["profile_dir"]
+        path.mkdir(exist_ok=True)
+        (path / "stored-cookie").write_text("manual-login")
+        return FakeBrowser()
+
+    m = _mgr(profiles_dir=tmp_path, browser_fn=launch)
+    m.start(email="", mode="manual", session_key="", login_email="")
+    staged = calls[0]["profile_dir"]
+    assert staged.parent == tmp_path
+    assert staged.name.startswith(".manual-")
+
+    m.mark_saved(email="real@x.com", session_key="sk-real")
+    target = m.profile_path("real@x.com")
+    assert not target.exists()
+    m.stop()
+
+    assert not staged.exists()
+    assert (target / "stored-cookie").read_text() == "manual-login"
+
+    m.start(email="real@x.com", mode="account", session_key="sk-real")
+    try:
+        assert calls[1]["profile_dir"] == target
+    finally:
+        m.stop()
 
 
 @pytest.mark.parametrize("captured", [False, True])

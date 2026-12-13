@@ -1,4 +1,4 @@
-"""手动登录：未登录接管浏览器 → 用户自己登录 → 自动取 sk 新建/更新账号。"""
+"""手动登录与账号列表共用 Chrome 资料，凭据同步独立于账号保存。"""
 import threading
 
 import pytest
@@ -52,8 +52,10 @@ class FakeBrowser:
         self.closed = True
 
 
-def _manager(browsers):
+def _manager(browsers, profiles_dir=None):
     def browser_fn(**kwargs):
+        if path := kwargs.get("profile_dir"):
+            path.mkdir(exist_ok=True, mode=0o700)
         b = FakeBrowser(**kwargs)
         browsers.append(b)
         return b
@@ -61,6 +63,7 @@ def _manager(browsers):
     return TakeoverManager(
         now_fn=lambda: "2026-07-30T00:00:00Z",
         launcher=FakeLauncher(),
+        profiles_dir=profiles_dir,
         browser_fn=browser_fn,
         wait_display_fn=lambda display: None,
         wait_web_fn=lambda host, port: None,
@@ -116,7 +119,8 @@ def env(tmp_path, monkeypatch):
     })
     browsers = []
     from server import deps
-    monkeypatch.setattr(deps, "TakeoverManager", lambda **kwargs: _manager(browsers))
+    monkeypatch.setattr(deps, "TakeoverManager",
+                        lambda **kwargs: _manager(browsers, kwargs["profiles_dir"]))
     probes = []
     result = {"value": ("alive", "有效", "real@x.com")}
 
@@ -129,7 +133,8 @@ def env(tmp_path, monkeypatch):
                      now_fn=lambda: "2026-07-30T00:00:00Z")
     c = TestClient(app)
     assert c.post("/api/login", json={"password": "pw"}).status_code == 200
-    return {"c": c, "app": app, "browsers": browsers, "probes": probes, "result": result}
+    yield {"c": c, "app": app, "browsers": browsers, "probes": probes, "result": result}
+    app.state.cr.takeover.stop()
 
 
 def _conn(env):
@@ -165,11 +170,11 @@ def test_manual_login_creates_account_from_probed_email(env):
     assert browser.kwargs["login_email"] == "typed@x.com"
     assert browser.kwargs["proxy"] == "socks5://u:p@1.2.3.4:1080"
     st = c.get("/api/takeover").json()
-    assert st["running"] is True and st["mode"] == "manual" and st["email"] is None
+    assert st["running"] is True and st["mode"] == "manual" and st["email"] == "typed@x.com"
 
-    # 还没登录：无 Cookie，不检测、不入库
+    # 账号已保存，没登录时不检测。
     r = c.post("/api/takeover/capture").json()
-    assert r == {"found": False, "saved": False, "email": None}
+    assert r == {"found": False, "saved": False, "email": "typed@x.com"}
     assert env["probes"] == []
 
     browser.cookie = "sk-ant-sid01-manual"
@@ -231,7 +236,7 @@ def test_dead_session_key_is_not_saved_or_reprobed(env):
     r = c.post("/api/takeover/capture").json()
     assert r["saved"] is False and r["repeat"] is True
     assert len(env["probes"]) == 1
-    assert db.get_account(_conn(env), "u@x.com") is None
+    assert not db.get_account(_conn(env), "u@x.com")["session_key"]
 
 
 def test_capture_in_account_mode_updates_only_on_new_key(env):
@@ -266,3 +271,120 @@ def test_relogin_before_capture_in_manual_mode_409(env):
     r = c.post("/api/takeover/relogin")
     assert r.status_code == 409
     assert "手动登录" in r.json()["detail"]
+
+
+@pytest.mark.parametrize("provider", ["claude", "chatgpt", "google"])
+def test_saved_browser_survives_restart_before_any_capture(env, tmp_path, provider):
+    c = env["c"]
+    email = "user@example.com"
+    response = c.post("/api/takeover/manual", json={
+        "provider": provider, "email": " User@Example.com ", "proxy_id": "p1",
+    })
+    assert response.status_code == 200
+    assert response.json()["email"] == email
+    assert c.get("/api/takeover").json()["email"] == email
+    first = env["browsers"][-1].kwargs
+    path = first["profile_dir"]
+    (path / "state").write_text(provider)
+    assert first.get("provider", "claude") == provider
+    assert first["proxy"]
+    assert c.delete(f"/api/accounts/{email}").status_code == 409
+    assert c.patch(f"/api/accounts/{email}", json={"email": "new@x.com"}).status_code == 409
+    assert c.post("/api/accounts/batch-delete", json={"emails": [email]}).status_code == 409
+    if provider != "claude":
+        assert c.post("/api/takeover/capture").status_code == 409
+        assert c.post("/api/takeover/relogin").status_code == 409
+    assert c.post("/api/takeover/stop").status_code == 200
+
+    app = create_app(data_dir=tmp_path, config_path=tmp_path / "config.yaml")
+    with TestClient(app) as client:
+        assert client.post("/api/login", json={"password": "pw"}).status_code == 200
+        row, = client.get("/api/accounts").json()
+        assert row["email"] == email and not row["session_key"]
+        assert row["browser_providers"] == [provider]
+        assert row["proxy_id"] == "p1"
+        response = client.post("/api/takeover/start", json={"email": email})
+        assert response.status_code == 200
+        assert response.json()["provider"] == provider
+        assert response.json()["mode"] == ("account" if provider == "claude" else provider)
+        last = env["browsers"][-1].kwargs
+        assert last["profile_dir"] == path
+        assert (path / "state").read_text() == provider
+        assert last["proxy"] == first["proxy"] and not last["session_key"]
+    assert env["probes"] == []
+
+
+def test_same_email_keeps_profiles_and_account_fields(env):
+    c = env["c"]
+    email = "user@example.com"
+    db.create_account(_conn(env), email, {
+        "display_name": "original", "session_key": "sk-original", "mail_key": "mail",
+    }, created_at="original")
+    profiles = {}
+    for provider in ["google", "chatgpt", "google"]:
+        r = c.post("/api/takeover/manual", json={"email": email, "provider": provider})
+        assert r.status_code == 200
+        browser = env["browsers"][-1].kwargs
+        assert not browser["session_key"]
+        path = browser["profile_dir"]
+        assert profiles.setdefault(provider, path) == path
+        (path / "state").write_text(provider)
+        c.post("/api/takeover/stop")
+    assert profiles["google"] != profiles["chatgpt"]
+    row, = c.get("/api/accounts").json()
+    assert row["browser_provider"] == "google"
+    assert set(row["browser_providers"]) == {"claude", "chatgpt", "google"}
+    assert row["created_at"] == row["display_name"] == "original"
+    assert row["session_key"] == "sk-original" and row["mail_key"] == "mail"
+    assert c.post("/api/takeover/start", json={"email": email, "provider": "claude"}).is_success
+    assert env["browsers"][-1].kwargs["session_key"] == "sk-original"
+    c.post("/api/takeover/stop")
+    assert c.get("/api/accounts").json()[0]["browser_provider"] == "claude"
+    new = "changed@example.com"
+    assert c.patch(f"/api/accounts/{email}", json={"email": new}).is_success
+    manager = env["app"].state.cr.takeover
+    for provider, old in profiles.items():
+        assert not old.exists()
+        assert (manager.profile_path(new, provider=provider) / "state").read_text() == provider
+    assert c.delete(f"/api/accounts/{new}").is_success
+    assert not manager.available_profiles(new)
+
+
+def test_manual_failure_does_not_save_or_change_accounts(env, monkeypatch):
+    c = env["c"]
+    email = "old@example.com"
+    row = db.create_account(_conn(env), email, {"display_name": "old"}, created_at="t")
+    assert c.post("/api/takeover/manual", json={"provider": "unknown", "email": email}).status_code == 400
+
+    def fail(**kwargs):
+        raise RuntimeError("launch failed")
+
+    monkeypatch.setattr(env["app"].state.cr.takeover, "_browser_fn", fail)
+    for address in ["new@example.com", email]:
+        r = c.post("/api/takeover/manual", json={
+            "provider": "google", "email": address, "proxy_id": "p1",
+        })
+        assert r.status_code == 500
+    assert db.list_accounts(_conn(env)) == [row]
+
+
+def test_legacy_case_and_profile_are_reused(env):
+    c = env["c"]
+    email = "User@Example.com"
+    db.create_account(_conn(env), email, {"display_name": "old"}, created_at="t")
+    manager = env["app"].state.cr.takeover
+    path = manager.profile_path(email, provider="google")
+    path.mkdir(parents=True)
+    (path / "state").write_text("old")
+    assert c.get("/api/accounts").json()[0]["browser_provider"] == "google"
+    assert c.post("/api/takeover/start", json={"email": email}).is_success
+    assert env["browsers"][-1].kwargs["profile_dir"] == path
+    c.post("/api/takeover/stop")
+    assert c.post("/api/takeover/manual", json={"email": email.lower()}).is_success
+    env["browsers"][-1].cookie = "sk-test"
+    env["result"]["value"] = ("alive", "ok", email.lower())
+    result = c.post("/api/takeover/capture").json()
+    assert not result["created"] and result["email"] == email
+    row, = db.list_accounts(_conn(env))
+    assert row["email"] == email and row["display_name"] == "old"
+    assert (path / "state").read_text() == "old"

@@ -242,6 +242,23 @@ def test_browser_profile_conflict_rolls_back_email_rename(tmp_path):
         assert (manager.profile_path(email) / "retained-state").read_text() == email
 
 
+def test_rename_conflict_in_one_site_preserves_all_profiles(tmp_path):
+    app, c = _client(tmp_path)
+    manager = app.state.cr.takeover
+    for site in ("claude", "chatgpt", "google"):
+        manager.profile_path("a@x.com", provider=site).mkdir(parents=True)
+    occupied = manager.profile_path("new@x.com", provider="google")
+    occupied.mkdir()
+    assert c.patch("/api/accounts/a@x.com", json={"email": "new@x.com"}).status_code == 409
+    assert db.get_account(app.state.cr.conn, "a@x.com") is not None
+    assert manager.available_profiles("a@x.com") == ["claude", "chatgpt", "google"]
+    assert manager.available_profiles("new@x.com") == ["google"]
+    result = c.post("/api/accounts/batch-delete", json={"emails": ["a@x.com", "new@x.com"]})
+    assert result.json()["deleted"] == 1
+    assert not manager.available_profiles("a@x.com")
+    assert occupied.exists()
+
+
 def test_batch_delete_preserves_active_takeover_and_other_profiles(tmp_path):
     app, c = _client(tmp_path)
     manager = app.state.cr.takeover

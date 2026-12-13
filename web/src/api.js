@@ -58,11 +58,11 @@ async function uploadOAuth(path, upload, params = {}, settings) {
   }).then(j);
 }
 
-async function takeoverStart(email, onStage) {
+async function takeoverStart(email, onStage, provider) {
   const response = await fetch("/api/takeover/start", {
     method: "POST",
     headers: { "content-type": "application/json", accept: "application/x-ndjson" },
-    body: JSON.stringify({ email }),
+    body: JSON.stringify({ email, provider }),
   });
   if (!response.ok || !response.headers.get("content-type")?.includes("application/x-ndjson")) {
     return j(response);

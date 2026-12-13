@@ -18,20 +18,10 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 
-const STORAGE_KEY = "cr:manual-login-options";
-
-function loadSaved() {
-  try {
-    return JSON.parse(localStorage.getItem(STORAGE_KEY) || "null") || {};
-  } catch {
-    return {};
-  }
-}
+export const browserSites = { claude: "Claude", chatgpt: "ChatGPT", google: "Google" };
 
 export function ManualLoginDialog({ open, onOpenChange, onStarted }) {
   const [provider, setProvider] = useState("claude");
-  const persistent = provider === "chatgpt" || provider === "google";
-  const providerLabel = provider === "google" ? "Google" : "ChatGPT";
   const [proxies, setProxies] = useState([]);
   const [proxyId, setProxyId] = useState("");
   const [email, setEmail] = useState("");
@@ -39,13 +29,11 @@ export function ManualLoginDialog({ open, onOpenChange, onStarted }) {
 
   useEffect(() => {
     if (!open) return;
-    const saved = loadSaved();
+    setProxyId("");
     api
       .getConfig()
       .then((cfg) => {
-        const list = cfg.saved_proxies || [];
-        setProxies(list);
-        setProxyId(list.some((p) => p.id === saved.proxyId) ? saved.proxyId : "");
+        setProxies(cfg.saved_proxies || []);
       })
       .catch((e) => {
         if (e?.status !== 401) toast.error("代理列表加载失败");
@@ -53,19 +41,18 @@ export function ManualLoginDialog({ open, onOpenChange, onStarted }) {
   }, [open]);
 
   async function doStart() {
-    if (busy || (persistent && !email.trim())) return;
+    if (busy || !email.trim()) return;
     setBusy(true);
     try {
-      await api.takeoverManual({
+      const info = await api.takeoverManual({
         provider,
-        email: email.trim() || undefined,
+        email: email.trim(),
         proxy_id: proxyId || undefined,
       });
-      localStorage.setItem(STORAGE_KEY, JSON.stringify({ proxyId }));
-      toast.success("登录浏览器已就绪，请点「打开画面」完成登录");
+      toast.success(`已保存账号 ${info.email}，浏览器已就绪`);
       setEmail("");
       onOpenChange(false);
-      onStarted?.();
+      onStarted?.(info);
     } catch (e) {
       if (e?.status === 401) return;
       toast.error(
@@ -87,31 +74,25 @@ export function ManualLoginDialog({ open, onOpenChange, onStarted }) {
           <AlertDialogTitle className="flex items-center gap-2">
             <LogIn className="size-4 text-primary" /> 手动登录
           </AlertDialogTitle>
-          <AlertDialogDescription>
-            {persistent ? `在接管画面中登录 ${providerLabel}。每个邮箱使用独立的浏览器资料，再次接管时可继续使用原来的登录状态。` : <>打开一个未登录的 claude.ai 浏览器，你在接管画面里自己登录任意邮箱（收码、过验证都手动完成）。
-            登录成功后系统会自动取出 sessionKey 并新建账号；如果该邮箱已存在，则更新它的 sessionKey。</>}
-          </AlertDialogDescription>
+          <AlertDialogDescription className="sr-only">账号的 Chrome 资料</AlertDialogDescription>
         </AlertDialogHeader>
         <div className="space-y-4 text-sm">
           <div className="space-y-1.5">
-            <Label htmlFor="manual-provider">账号平台</Label>
+            <Label htmlFor="manual-provider">登录网站</Label>
             <OptionSelect
               id="manual-provider"
               value={provider}
               onValueChange={setProvider}
               disabled={busy}
-              options={[
-                { value: "claude", label: "Claude 账号" },
-                { value: "chatgpt", label: "ChatGPT 账号" },
-                { value: "google", label: "Google 账号" },
-              ]}
+              options={Object.entries(browserSites).map(([value, label]) => ({ value, label }))}
             />
           </div>
           <div className="space-y-1.5">
-            <Label htmlFor="manual-email">{persistent ? `${providerLabel} 账号邮箱` : "邮箱（可选）"}</Label>
+            <Label htmlFor="manual-email">账号邮箱</Label>
             <Input
               id="manual-email"
               type="email"
+              required
               placeholder="user@example.com"
               value={email}
               disabled={busy}
@@ -119,28 +100,23 @@ export function ManualLoginDialog({ open, onOpenChange, onStarted }) {
               onChange={(e) => setEmail(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && !busy && doStart()}
             />
-            <p className="text-xs text-muted-foreground">
-              {persistent ? "请在接管画面中使用此邮箱对应的账号。" : "填写后会预填到登录框。账号最终以 claude.ai 返回的邮箱入库，查不到时才用这里填的邮箱。"}
-            </p>
           </div>
           <div className="space-y-1.5">
-            <Label htmlFor="manual-proxy">代理</Label>
+            <Label htmlFor="manual-proxy">账号代理（所有网站共用）</Label>
             <ProxySelect
               id="manual-proxy"
               value={proxyId}
               proxies={proxies}
               disabled={busy}
-              noneHint="直连，账号不绑定代理"
+              noneLabel="沿用账号代理"
+              noneHint="新账号直连"
               onChange={setProxyId}
             />
-            <p className="text-xs text-muted-foreground">
-              {persistent ? "本次接管使用所选代理。" : "浏览器经所选代理登录，取出的 sk 也会绑定该代理（之后检测 / 接管都走它）。"}
-            </p>
           </div>
         </div>
         <AlertDialogFooter>
           <AlertDialogCancel disabled={busy}>取消</AlertDialogCancel>
-          <Button onClick={doStart} disabled={busy || (persistent && !email.trim())}>
+          <Button onClick={doStart} disabled={busy || !email.trim()}>
             {busy ? <Spinner /> : <LogIn />} {busy ? "正在启动浏览器…" : "开始"}
           </Button>
         </AlertDialogFooter>

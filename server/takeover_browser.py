@@ -331,8 +331,7 @@ class _BrowserHandle:
         # 确认一次。这里不再干等到 sessionKey 超时，而是明确等人工放行後再继续。
         self._wait_external_auth()
 
-        # 接管只允许已有 sessionKey 的老账号启动，因此重新登录无需再跑注册
-        # onboarding；新 cookie 才是是否恢复成功的最终判据。
+        # 自动重新登录以取得新的登录 Cookie 为准。
         session_key = wait_for_session_key(page, timeout_ms=30_000)
         if not session_key:
             raise RuntimeError("未取得新的 sessionKey；账号可能已被封或登录未完成")
@@ -389,10 +388,9 @@ def _sync_session_key(context, session_key: str) -> None:
 def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = ":100",
                           login_email: str = "", profile_dir=None, on_stage=None,
                           notify: dict | None = None, provider: str = "claude"):
-    """开一个 claude.ai 的 Google Chrome（挂在指定 X display 上），返回带 .close() 的句柄。
+    """在指定 X display 上打开账号的 Chrome 资料，返回带 .close() 的句柄。
 
-    有 session_key 时按需同步 Cookie 打开已登录首页；为空时是「手动登录」模式：
-    直接打开登录页（可选预填邮箱），由用户在接管画面里完成登录。
+    有 Claude 凭据时按需同步，已有持久登录状态时直接打开首页。
 
     浏览器对代理的连接池上限低于中继槽位：用户逐个打开新站点时，由浏览器关掉
     已访问站点的空闲长连接，而不是让新连接在中继里排队到超时。
@@ -430,22 +428,18 @@ def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = "
         # 持久化上下文启动时自带一个空白标签页，直接复用，接管画面里不留多余空页。
         context = session.context
         page = context.pages[0] if context.pages else context.new_page()
-        if provider in PERSISTENT_BROWSER_URLS:
-            _open_takeover_page(page, PERSISTENT_BROWSER_URLS[provider])
-            return _BrowserHandle(session, relay, page, notify=notify)
-        if not session_key:
-            if _open_takeover_page(page, LOGIN_URL):
-                log("手动登录浏览器已打开 claude.ai 登录页（页面在接管画面中继续加载）。")
-                if login_email:
-                    _prefill_login_email(page, login_email)
-            return _BrowserHandle(session, relay, page, notify=notify)
         report("session")
-        _sync_session_key(context, session_key)
+        url = PERSISTENT_BROWSER_URLS.get(provider)
+        if not url:
+            if session_key:
+                _sync_session_key(context, session_key)
+            logged_in = session_key or (profile_dir and extract_session_key(page))
+            url = "https://claude.ai" if logged_in else LOGIN_URL
         report("page")
-        if _open_takeover_page(page, "https://claude.ai"):
-            log("接管浏览器已同步登录会话并打开 claude.ai（页面在接管画面中继续加载）。")
-        else:
+        if not _open_takeover_page(page, url):
             report("page_unavailable")
+        elif url == LOGIN_URL and login_email:
+            _prefill_login_email(page, login_email)
     except Exception as exc:
         session.close()
         if relay is not None:

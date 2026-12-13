@@ -79,7 +79,7 @@ import { TakeoverProgress } from "@/components/takeover-progress";
 import { ExternalAuthNotice } from "@/components/external-auth-notice";
 import { ExportDialog } from "@/components/export-dialog";
 import { ImportDialog } from "@/components/import-dialog";
-import { ManualLoginDialog } from "@/components/manual-login-dialog";
+import { browserSites, ManualLoginDialog } from "@/components/manual-login-dialog";
 import { useOrgPicker } from "@/components/org-select-dialog";
 import {
   ANDROID_VIEWER,
@@ -199,7 +199,7 @@ function matchFilter(a, filter) {
 function matchQuery(a, q, proxyById) {
   if (!q) return true;
   return [a.email, a.display_name, proxyById[a.proxy_id]?.name, parseProxyUrl(a.proxy)?.address,
-    a.session_key, planLabel(a.plan)]
+    a.session_key, planLabel(a.plan), ...(a.browser_providers || [])]
     .some((v) => String(v || "").toLowerCase().includes(q));
 }
 
@@ -593,9 +593,8 @@ export default function Accounts({ attach, running, navigate }) {
   const [exportOpen, setExportOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [manualOpen, setManualOpen] = useState(false);
-  const chatgptActive = takeover.mode === "chatgpt";
-  const profileProviderActive = chatgptActive || takeover.mode === "google";
-  const profileProviderLabel = takeover.mode === "google" ? "Google" : "ChatGPT";
+  const claudeActive = takeover.mode === "account" || takeover.mode === "manual";
+  const currentSite = browserSites[takeover.mode] || browserSites.claude;
   const [capturing, setCapturing] = useState(false);
   const busyRef = useRef(false);
   const [copiedEmail, setCopiedEmail] = useState("");
@@ -730,7 +729,7 @@ export default function Accounts({ attach, running, navigate }) {
 
   // 接管期间每 5 秒自动取一次 sk：手动登录成功后无需任何操作即可入库。
   useEffect(() => {
-    if (!takeover.running || profileProviderActive) return undefined;
+    if (!takeover.running || !claudeActive) return undefined;
     let inflight = false;
     const timer = setInterval(async () => {
       if (inflight || busyRef.current) return;
@@ -746,7 +745,7 @@ export default function Accounts({ attach, running, navigate }) {
       }
     }, 5000);
     return () => clearInterval(timer);
-  }, [takeover.running, profileProviderActive]);
+  }, [takeover.running, claudeActive]);
 
   // 接管期间定时刷新状态：除了 sessionKey，还要知道浏览器是不是停在 Duo/SSO 验证页。
   // 用 3 秒轮询（比取 sk 的 5 秒快一点），让人一点确认面板就能跟上。
@@ -1021,7 +1020,7 @@ export default function Accounts({ attach, running, navigate }) {
     }
   }
 
-  const startTakeover = async (acctEmail) => {
+  const startTakeover = async (acctEmail, provider) => {
     if (takeoverBusyTip) return;
     setStartingTakeoverEmail(acctEmail);
     const requestedAt = Date.now();
@@ -1039,8 +1038,9 @@ export default function Accounts({ attach, running, navigate }) {
         if (next === "page_unavailable") pageUnavailable = true;
         else stage = next;
         toast.loading(title, { id, ...progress() });
-      });
-      setTakeover({ ...info, running: true, mode: "account" });
+      }, provider);
+      setTakeover({ ...info, running: true });
+      refreshLists();
       toast.success("接管浏览器已就绪", {
         id,
         ...progress("ready"),
@@ -1055,7 +1055,7 @@ export default function Accounts({ attach, running, navigate }) {
         api.takeoverStatus().then(setTakeover).catch(() => {});
       }
       const message = {
-        400: "该账号无 sessionKey",
+        400: e.body?.detail || "账号或登录网站无效",
         403: "接管功能已禁用",
         404: "账号不存在",
         409: "已有接管会话，请先结束",
@@ -1073,11 +1073,12 @@ export default function Accounts({ attach, running, navigate }) {
     busyRef.current = true;
     try {
       // 结束前最后取一次，避免刚登录完还没轮询到就把浏览器关了。
-      if (!profileProviderActive) await captureOnce(false).catch(() => {});
+      if (claudeActive) await captureOnce(false).catch(() => {});
       await api.takeoverStop();
       setTakeover({ running: false, email: null });
-    } catch {
-      /* ignore */
+      refreshLists();
+    } catch (e) {
+      if (e.status !== 401) toast.error("结束接管失败，请重试");
     } finally {
       busyRef.current = false;
     }
@@ -1299,17 +1300,17 @@ export default function Accounts({ attach, running, navigate }) {
                     <span className="absolute inline-flex size-full animate-ping rounded-full bg-info opacity-60" />
                     <span className="relative inline-flex size-2 rounded-full bg-info" />
                   </span>
-                  {profileProviderActive ? `正在接管 ${profileProviderLabel}：${takeover.profile_email}` : takeover.mode === "manual" && !takeover.email ? "手动登录中" : `正在接管：${takeover.email}`}
+                  正在接管 {currentSite} · {takeover.email || takeover.profile_email || "手动登录中"}
                 </span>
               }
               actions={
                 <>
                   <OpenTakeoverViewer />
-                  {!profileProviderActive && <Button variant="outline" size="sm" onClick={captureNow} disabled={relogging || capturing}>
+                  {claudeActive && <Button variant="outline" size="sm" onClick={captureNow} disabled={relogging || capturing}>
                     {capturing ? <Spinner /> : <ScanSearch />}
                     {capturing ? "提取中…" : "提取 sk"}
                   </Button>}
-                  {takeover.email && (
+                  {claudeActive && takeover.email && (
                     <Button variant="outline" size="sm" onClick={reloginTakeover} disabled={relogging || capturing}>
                       {relogging ? <Spinner /> : <RotateCcw />}
                       {relogging ? "重新登录中…" : "重新自动登录"}
@@ -1329,9 +1330,6 @@ export default function Accounts({ attach, running, navigate }) {
                 onOpen={() => window.open("/takeover.html", "_blank", "noopener,noreferrer")}
                 onPasscode={submitPasscode}
               />
-              {profileProviderActive ? `在接管画面中使用 ${profileProviderLabel}。再次用同一邮箱接管时会复用浏览器资料。` : takeover.mode === "manual" && !takeover.email
-                ? "在接管画面完成登录后，会自动提取 sessionKey 并新建账号。"
-                : "接管期间每 5 秒自动提取一次 sessionKey，有变化时自动入库。"}
               {!window.isSecureContext && (
                 <span className="mt-1 block text-warning">
                   当前通过 HTTP 访问面板，接管画面需要 HTTPS：请改用 https:// 地址打开面板。
@@ -1454,6 +1452,8 @@ export default function Accounts({ attach, running, navigate }) {
                 const isSelected = selected.has(a.email);
                 const act = androidAction(a);
                 const noSk = a.session_key ? null : "该账号没有 sessionKey";
+                const site = browserSites[a.browser_provider] || browserSites.claude;
+                const otherSites = (a.browser_providers || []).filter((p) => p !== a.browser_provider);
                 return (
                   <m.tr
                     key={a.email}
@@ -1485,8 +1485,8 @@ export default function Accounts({ attach, running, navigate }) {
                           {/* 注册状态只在非成功时提示 */}
                           {a.status !== "success" ? <StatusBadge status={a.status} /> : null}
                         </div>
-                        {a.display_name || a.session_key ? (
                           <div className="flex max-w-full min-w-0 items-center gap-2 text-xs text-muted-foreground">
+                            <span className="shrink-0" title="默认接管网站">{site}</span>
                             {a.display_name ? (
                               <span className="truncate" title={a.display_name}>{a.display_name}</span>
                             ) : null}
@@ -1496,7 +1496,6 @@ export default function Accounts({ attach, running, navigate }) {
                               </span>
                             ) : null}
                           </div>
-                        ) : null}
                       </div>
                     </TableCell>
                     <TableCell><PlanBadge acct={a} /></TableCell>
@@ -1525,8 +1524,9 @@ export default function Accounts({ attach, running, navigate }) {
                         >
                           {authorizing.has(a.email) ? <Spinner /> : <KeyRound />}
                         </TipButton>
-                        <TipButton variant="ghost" size="icon-sm" tip={noSk || takeoverBusyTip || "接管浏览器"}
-                          className="text-info hover:text-info" disabled={!!noSk || !!takeoverBusyTip}
+                        <TipButton variant="ghost" size="icon-sm" tip={takeoverBusyTip || `接管 ${site}`}
+                          aria-label={`接管 ${site} · ${a.email}`}
+                          className="text-info hover:text-info" disabled={!!takeoverBusyTip}
                           aria-busy={startingTakeoverEmail === a.email}
                           onClick={() => startTakeover(a.email)}>
                           {startingTakeoverEmail === a.email ? <Spinner /> : <MonitorPlay />}
@@ -1560,6 +1560,13 @@ export default function Accounts({ attach, running, navigate }) {
                             </Button>
                           </DropdownMenuTrigger>
                           <DropdownMenuContent align="end" className="w-44">
+                            {otherSites.map((provider) => (
+                              <DropdownMenuItem key={provider} disabled={!!takeoverBusyTip}
+                                onSelect={() => startTakeover(a.email, provider)}>
+                                <MonitorPlay /> 接管 {browserSites[provider]}
+                              </DropdownMenuItem>
+                            ))}
+                            {otherSites.length > 0 && <DropdownMenuSeparator />}
                             <DropdownMenuItem disabled={running} onSelect={() => doRerun(a.email)}>
                               <RotateCcw /> 重跑注册
                             </DropdownMenuItem>
@@ -1785,9 +1792,8 @@ export default function Accounts({ attach, running, navigate }) {
             </AlertDialogMedia>
             <AlertDialogTitle>删除账号？</AlertDialogTitle>
             <AlertDialogDescription>
-              {deleteTargets.length === 1
-                ? `确认删除账号 ${deleteTargets[0]}？此操作不可恢复。`
-                : `确认删除所选的 ${deleteTargets.length} 个账号？此操作不可恢复。`}
+              {deleteTargets.length === 1 ? `将删除账号 ${deleteTargets[0]}` : `将删除选中的 ${deleteTargets.length} 个账号`}
+              及其所有网站的 Chrome 资料。此操作不可恢复。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -1832,7 +1838,11 @@ export default function Accounts({ attach, running, navigate }) {
       <ManualLoginDialog
         open={manualOpen}
         onOpenChange={setManualOpen}
-        onStarted={() => api.takeoverStatus().then(setTakeover).catch(() => {})}
+        onStarted={(info) => {
+          setTakeover({ ...info, running: true });
+          clearFilters();
+          refreshLists();
+        }}
       />
       <ImportDialog open={importOpen} onOpenChange={setImportOpen} onImported={refreshLists} />
       <AndroidInstallDialog

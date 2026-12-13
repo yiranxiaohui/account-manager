@@ -31,7 +31,7 @@ from server import (
 from server.config_store import CONFIG_LOCK, save_config, to_dict
 from server.deps import AppState, default_now
 from server.runner import RunnerBusy
-from server.takeover import TakeoverBusy, TakeoverError
+from server.takeover import BROWSER_PROVIDERS, PROFILE_ONLY_PROVIDERS, TakeoverBusy, TakeoverError
 from server.android import AndroidBusy, AndroidError
 from server.android_sdk import InstallError as AndroidInstallError
 from server.proxy_subscriptions import ProxySubscriptionError
@@ -402,9 +402,19 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
                 }
         return list(seen.values())
 
+    def _browser_options(row):
+        profiles = state.takeover.available_profiles(row["email"])
+        preferred = row.get("browser_provider")
+        if row.get("session_key") and "claude" not in profiles:
+            profiles.insert(0, "claude")
+        if preferred not in BROWSER_PROVIDERS:
+            preferred = profiles[0] if profiles else "claude"
+        return {"browser_provider": preferred,
+                "browser_providers": [preferred, *(p for p in profiles if p != preferred)]}
+
     @app.get("/api/accounts")
     def accounts(_=Depends(require_auth)):
-        return [{**r, "text": _account_text(r)} for r in _account_rows()]
+        return [{**r, **_browser_options(r), "text": _account_text(r)} for r in _account_rows()]
 
     @app.get("/api/accounts/export")
     def accounts_export(
@@ -544,6 +554,7 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
             raise HTTPException(status_code=400, detail="未选择任何账号")
         _guard_android_running(emails)
         _guard_takeover_running(emails)
+        emails = [email for email in emails if db.get_account(state.conn, email) is not None]
         for email in emails:
             state.takeover.delete_profile(email)
         deleted = db.delete_accounts(state.conn, emails)
@@ -764,23 +775,55 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
 
     @app.post("/api/takeover/start")
     async def takeover_start(request: Request, _=Depends(require_auth)):
+        return await _launch_browser(request, manual=False)
+
+    @app.post("/api/takeover/manual")
+    async def takeover_manual(request: Request, _=Depends(require_auth)):
+        return await _launch_browser(request, manual=True)
+
+    async def _launch_browser(request: Request, *, manual: bool):
         cfg = state.config()
         if not cfg.takeover_enabled:
             raise HTTPException(status_code=403, detail="接管功能已禁用")
-        body = await request.json() if await request.body() else {}
-        email = str(body.get("email", "") or "")
-        row = db.get_account(state.conn, email)
-        if row is None:
+        body = await _json_object(request)
+        raw_email = body.get("email", "")
+        if not isinstance(raw_email, str):
+            raise HTTPException(status_code=400, detail="email 必须是字符串")
+        raw_email = raw_email.strip()
+        row = db.get_browser_account(state.conn, raw_email) if raw_email else None
+        if not manual and row is None:
             raise HTTPException(status_code=404, detail="账号不存在")
-        if not row.get("session_key"):
-            raise HTTPException(status_code=400, detail="该账号无 sessionKey")
+        email = row["email"] if row else (_valid_email(raw_email) if raw_email else "")
+        provider = body.get("provider")
+        if "provider" not in body:
+            provider = "claude" if manual else _browser_options(row)["browser_provider"]
+        if provider not in BROWSER_PROVIDERS:
+            raise HTTPException(status_code=400, detail="不支持的接管平台")
+        if not email and provider in PROFILE_ONLY_PROVIDERS:
+            raise HTTPException(status_code=400, detail="请输入账号邮箱")
+        proxy_id = ""
+        proxy = (row or {}).get("proxy") or ""
+        if manual and body.get("proxy_id") not in ("", None):
+            proxy_id, proxy = _resolve_account_proxy(body["proxy_id"])
+        mode = provider if provider in PROFILE_ONLY_PROVIDERS else ("manual" if manual else "account")
+        session_key = (row.get("session_key") or "") if mode == "account" else ""
+
         def start(**kwargs):
             try:
-                return state.takeover.start(
-                    email=email, session_key=row["session_key"], proxy=row.get("proxy") or "",
+                info = state.takeover.start(
+                    email=email, mode=mode, login_email=email if not session_key else "",
+                    session_key=session_key, proxy=proxy,
                     idle_timeout_s=cfg.takeover_idle_timeout_min * 60,
                     notify=_external_auth_notify(cfg, email), **kwargs,
                 )
+                if email and (manual or row.get("browser_provider") != provider):
+                    try:
+                        db.save_browser_account(state.conn, email, provider, created_at=state.now_fn(),
+                                                proxy_id=proxy_id, proxy=proxy if proxy_id else "")
+                    except Exception:
+                        state.takeover.stop()
+                        raise
+                return {**info, "mode": mode, "login_email": email, "provider": provider}
             except TakeoverBusy:
                 raise HTTPException(status_code=409, detail="已有接管会话，请先结束")
             except HTTPException:
@@ -792,52 +835,6 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
             return StreamingResponse(_takeover_start_events(start), media_type="application/x-ndjson",
                                      headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
         return await asyncio.to_thread(start)
-
-    @app.post("/api/takeover/manual")
-    async def takeover_manual(request: Request, _=Depends(require_auth)):
-        """手动登录：开一个未登录的接管浏览器打开登录页。body: {email?, proxy_id?}。"""
-        cfg = state.config()
-        if not cfg.takeover_enabled:
-            raise HTTPException(status_code=403, detail="接管功能已禁用")
-        try:
-            body = await request.json() if await request.body() else {}
-        except Exception:  # noqa: BLE001
-            raise HTTPException(status_code=400, detail="请求体必须是 JSON") from None
-        if not isinstance(body, dict):
-            raise HTTPException(status_code=400, detail="请求体必须是对象")
-        email = body.get("email") or ""
-        if not isinstance(email, str):
-            raise HTTPException(status_code=400, detail="email 必须是字符串")
-        email = email.strip().lower()
-        if email and not sk_import.EMAIL_RE.fullmatch(email):
-            raise HTTPException(status_code=400, detail="邮箱格式不正确")
-        provider = body.get("provider", "claude")
-        if provider not in ("chatgpt", "google", "claude"):
-            raise HTTPException(status_code=400, detail="不支持的接管平台")
-        provider_labels = {"chatgpt": "ChatGPT", "google": "Google"}
-        if provider in provider_labels and not email:
-            raise HTTPException(status_code=400, detail=f"请输入 {provider_labels[provider]} 账号邮箱")
-        mode = provider if provider in provider_labels else "manual"
-        proxy_id = body.get("proxy_id") or None
-        if proxy_id is not None and not isinstance(proxy_id, str):
-            raise HTTPException(status_code=400, detail="proxy_id 必须是字符串")
-        proxy = resolve_saved_proxy(cfg, proxy_id) if proxy_id else ""
-        try:
-            info = await asyncio.to_thread(
-                state.takeover.start,
-                email="",
-                session_key="",
-                proxy=proxy,
-                idle_timeout_s=cfg.takeover_idle_timeout_min * 60,
-                mode=mode,
-                login_email=email,
-                notify=_external_auth_notify(cfg, email),
-            )
-        except TakeoverBusy:
-            raise HTTPException(status_code=409, detail="已有接管会话，请先结束")
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(status_code=500, detail=f"启动手动登录失败：{exc}")
-        return {**info, "mode": mode, "login_email": email}
 
     capture_lock = asyncio.Lock()
 
@@ -891,13 +888,15 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
                     )
                 except ValueError:
                     pass  # 地址无法放进代理池（旧数据）：照旧保存，等用户改选
-            created = db.get_account(state.conn, email) is None
+            existing = db.get_browser_account(state.conn, email)
+            created = existing is None
             if created:
                 db.upsert_account(
                     state.conn, email, email.split("@", 1)[1], "", "", None, "success",
                     session_key=session_key, proxy=proxy, proxy_id=proxy_id, created_at=now,
                 )
             else:
+                email = existing["email"]
                 fields = {"session_key": session_key}
                 if proxy:
                     fields["proxy"] = proxy
@@ -909,7 +908,7 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
             log(f"已从接管浏览器取得 sessionKey 并{'新建' if created else '更新'}账号：{email}")
             notes = []
             login_email = ctx["login_email"]
-            if found_email and login_email and found_email.lower() != login_email:
+            if found_email and login_email and found_email.lower() != login_email.lower():
                 notes.append(f"实际登录的是 {found_email}，与填写的 {login_email} 不同")
             if not found_email and not ctx["email"] and not login_email:
                 notes.append("未取得邮箱，使用占位标识")
@@ -933,6 +932,8 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
         info = state.takeover.status()
         if not info.get("running"):
             raise HTTPException(status_code=409, detail="当前没有活动的接管会话")
+        if info.get("mode") in PROFILE_ONLY_PROVIDERS:
+            raise HTTPException(status_code=409, detail="请在接管画面中登录该网站")
         if not info.get("email"):
             raise HTTPException(
                 status_code=409, detail="手动登录会话尚未取得 sessionKey，无法自动重新登录",

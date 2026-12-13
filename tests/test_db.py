@@ -129,6 +129,7 @@ def test_migrate_adds_session_columns(tmp_path):
     cols = {r[1] for r in conn2.execute("PRAGMA table_info(accounts)").fetchall()}
     assert "session_key" in cols
     assert "proxy" in cols
+    assert "browser_provider" in cols
 
 
 def test_update_account_check(tmp_path):

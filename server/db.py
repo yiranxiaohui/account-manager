@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS accounts (
   access_token TEXT, refresh_token TEXT, oauth_expires_at TEXT, oauth_scope TEXT,
   org_uuid TEXT, account_uuid TEXT, oauth_at TEXT, org_name TEXT,
   plan TEXT, plan_orgs TEXT, plan_checked_at TEXT,
-  usage TEXT, usage_checked_at TEXT, usage_orgs TEXT, usage_org_uuid TEXT
+  usage TEXT, usage_checked_at TEXT, usage_orgs TEXT, usage_org_uuid TEXT,
+  browser_provider TEXT
 );
 """
 
@@ -55,6 +56,7 @@ _ACCOUNT_EXTRA_COLS = (
     ("usage_checked_at", "TEXT"),
     ("usage_orgs", "TEXT"),
     ("usage_org_uuid", "TEXT"),
+    ("browser_provider", "TEXT"),
 )
 
 
@@ -178,6 +180,14 @@ def get_account(conn, email) -> dict | None:
     return dict(row) if row else None
 
 
+def get_browser_account(conn, email: str) -> dict | None:
+    """旧记录可能保留大小写，按 Chrome 资料的邮箱规则查找，优先用完全匹配的行。"""
+    return _row(conn.execute(
+        "SELECT * FROM accounts WHERE email=? COLLATE NOCASE ORDER BY email=? DESC LIMIT 1",
+        (email, email),
+    ).fetchone())
+
+
 # 可写入的账号字段；email/status 等由注册流程维护，不开放。proxy / proxy_id 只能由
 # 服务端按代理池条目成对写入（面板只传 proxy_id，见 server.account_proxy）。
 ACCOUNT_EDITABLE_FIELDS = (
@@ -207,6 +217,20 @@ def create_account(conn, email, fields: dict, *, created_at: str,
         raise AccountExists(email) from None
     conn.commit()
     return get_account(conn, email)
+
+
+def save_browser_account(conn, email: str, provider: str, *, created_at: str,
+                         proxy_id: str = "", proxy: str = "") -> None:
+    """浏览器启动成功后记录默认入口。已有账号只在明确选了代理时更新绑定。"""
+    conn.execute(
+        "INSERT INTO accounts(email, domain, created_at, status, browser_provider, proxy_id, proxy) "
+        "VALUES(?, ?, ?, 'success', ?, ?, ?) "
+        "ON CONFLICT(email) DO UPDATE SET browser_provider=excluded.browser_provider, "
+        "proxy_id=CASE WHEN excluded.proxy_id<>'' THEN excluded.proxy_id ELSE accounts.proxy_id END, "
+        "proxy=CASE WHEN excluded.proxy_id<>'' THEN excluded.proxy ELSE accounts.proxy END",
+        (email, email.split("@", 1)[-1], created_at, provider, proxy_id, proxy),
+    )
+    conn.commit()
 
 
 def rename_account(conn, old_email, new_email) -> bool:

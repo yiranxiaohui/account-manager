@@ -201,6 +201,47 @@ def test_takeover_reopen_preserves_login_cookie_attributes(tmp_path, desktop, mo
         handle.close()
 
 
+@pytest.mark.parametrize("provider, home", [
+    ("claude", "https://claude.ai/"),
+    ("google", "https://accounts.google.com/"),
+    ("chatgpt", "https://chatgpt.com/"),
+])
+def test_manual_profile_reopens_without_a_database_key(tmp_path, desktop, monkeypatch, provider, home):
+    def offline_launch(**kwargs):
+        session = browser.launch_chromium(**kwargs)
+        session.context.route("**/*", lambda route: route.fulfill(
+            content_type="text/html", body='<input placeholder="Enter your email">',
+        ))
+        return session
+
+    monkeypatch.setattr(takeover_browser, "launch_chromium", offline_launch)
+    monkeypatch.setattr(takeover_browser, "build_proxy_options", lambda *args, **kwargs: (
+        {"server": "socks5://127.0.0.1:9"}, None, None,
+    ))
+    options = dict(provider=provider, session_key="", display=desktop,
+                   profile_dir=tmp_path / provider, login_email="a@example.com")
+    first = takeover_browser.open_takeover_browser(**options)
+    try:
+        page = first._page
+        page.wait_for_load_state()
+        page.evaluate("localStorage.setItem('test', 'saved')")
+        page.evaluate("document.cookie = 'remember=local; Max-Age=3600; path=/; Secure'")
+        if provider == "claude":
+            page.evaluate("document.cookie = 'sessionKey=offline; Max-Age=3600; path=/; Secure'")
+    finally:
+        first.close()
+
+    again = takeover_browser.open_takeover_browser(**options)
+    try:
+        page = again._page
+        page.wait_for_load_state()
+        assert page.url == home
+        assert page.evaluate("localStorage.getItem('test')") == "saved"
+        assert "remember=local" in page.evaluate("document.cookie")
+    finally:
+        again.close()
+
+
 def test_first_page_has_normal_screen_and_can_resize_later(tmp_path, desktop):
     from Xlib import display
     from Xlib.ext import randr

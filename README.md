@@ -77,30 +77,23 @@ docker compose up -d
 
 对应的面板内部接口（需面板登录 Cookie）：`GET /api/accounts`、`POST /api/accounts`、`PATCH /api/accounts/{email}`、`DELETE /api/accounts/{email}`、`POST /api/accounts/batch-delete`（body `{"emails": [...]}`）、`POST /api/accounts/batch-proxy`（body `{"emails": [...], "proxy_id": "…"}`）、`GET /api/proxies/usage`（每个代理池条目绑定的账号数）、`POST /api/accounts/{email}/usage`（切换额度显示的工作空间并查询）。
 
-## Selkies 网页接管（免密登录）
+## Selkies 网页接管
 
-账号列表里凡抓到 `sessionKey` 的账号，都可点「接管」：后台会用这份 Cookie 开一个
-已登录 claude.ai 的浏览器，并通过 [Selkies](https://github.com/selkies-project/selkies)
-把画面推到网页上，让你实时接管操作。
+账号列表里的每个账号都可以接管，包括没有 `sessionKey` 的账号。点邮箱所在行的显示器图标，
+即可打开上次使用的网站和 Chrome 资料。画面通过 [Selkies](https://github.com/selkies-project/selkies)
+传到网页，点「打开画面」即可操作。
 
 - 接管浏览器挂在独立的 Xvfb 虚拟屏（`:100`）上，Selkies 把这块屏编码成 H.264 视频，经与面板
   同一端口的 WebSocket 推给网页；默认 30 帧，可在接管画面左侧的侧边栏里调帧率、画质和编码。
 - **画面分辨率跟随浏览器窗口**：调整窗口或全屏时，虚拟屏会实时调到同样大小，接管浏览器随之铺满，
   不缩放、不留黑边，鼠标坐标始终准确。首次打开网页前先通过 RandR 将桌面设为 `1280×900`，
   网页不会因画面尚未连接而读到 `8192×4096` 的初始化尺寸；后续仍可扩大到 Xvfb 的原有上限。
-- **手动登录平台**：账号页的「手动登录」可以选择 Claude、ChatGPT 或 Google。Claude 模式
-  打开 claude.ai 登录页，登录完成后自动提取 sessionKey 并新建或更新 Claude 账号；ChatGPT
-  和 Google 模式分别打开对应的登录页，不读取 Claude sessionKey。
-- **每个账号独立保留浏览器资料**：普通接管使用 `data/browser-profiles/<邮箱 SHA-256>/`，
-  重开后保留持久 Cookie、Local Storage、IndexedDB 等站点数据。启动时复用与数据库一致的
-  `sessionKey`，保留其有效期、SameSite 等属性；仅清理 claude.ai 下的冲突值，缺少根路径
-  登录 Cookie 时才补入数据库凭据。会话 Cookie 关闭后可能消失，此时也会自动补入。
-  ChatGPT 与 Google 手动登录使用 `data/browser-profiles/chatgpt/` 和
-  `data/browser-profiles/google/` 下按邮箱隔离的资料目录，结束接管后仍保留登录状态；Claude
-  手动登录继续使用空白临时资料，结束后清理。资料目录权限为 `0700`，包含登录凭据，
-  应随 `data/` 一起备份。账号改名时迁移资料，删除时一并清理；正在接管的账号须先结束接管。
-  如果接管期间取到了另一账号的凭据，或结束时发现尚未确认的新凭据，该次资料会在浏览器关闭后丢弃，
-  避免下次接管复用混合账号的状态。启动失败不会删除已有资料。
+- **Chrome 资料**按邮箱和网站隔离。手动登录和列表接管共用同一份资料，保留持久 Cookie、
+  Local Storage、IndexedDB 等。网站仍可能让登录过期或要求重新验证。
+- **备份和清理**。Claude 沿用 `data/browser-profiles/<邮箱 SHA-256>/`，ChatGPT 和 Google
+  沿用该根目录下的 `chatgpt/<邮箱 SHA-256>/` 和 `google/<邮箱 SHA-256>/`。目录权限为
+  `0700`，含登录凭据，应随 `data/` 一起备份。改邮箱会迁移该账号各网站的资料，删除账号会
+  一并清除这些资料。进行这两项操作前需结束该账号的接管。
 - **双向剪贴板**：本机复制的内容可直接在接管画面粘贴（含中文），接管画面里复制的内容也会同步回本机；
   首次使用时浏览器会询问是否允许访问剪贴板。Mac 上的 ⌘ 组合键会映射成 Ctrl。
 - 手机和平板可用侧边栏的触控板模式和屏幕键盘（支持中文输入法）。
@@ -146,22 +139,19 @@ docker compose up -d
 - **注册流程**：`run_browser` 在打开登录链接或提交验证码之后同样会等这一步；注册是无人值守的，
   所以超时会明确报「请在面板手动登录/接管该账号」，已建好的邮箱和子 key 不会被白白丢弃。
 
-### 手动登录任意邮箱（自动取 sk 建号）
+### 手动登录与再次接管
 
-账号页右上角的「手动登录…」会先选择平台，再开一个**未登录**的接管浏览器。Claude 模式打开
-claude.ai 登录页并自动取 sk 建号，ChatGPT 和 Google 模式分别打开对应的登录页并保留按邮箱
-隔离的浏览器资料，用于继续使用已登录的网页账号：
+1. 在「账号管理 → 手动登录」选择 Claude、ChatGPT 或 Google，填写邮箱。默认沿用账号代理，
+   新账号默认直连。选择代理池条目会更新该邮箱在所有网站共用的代理。
+2. 浏览器启动成功后，邮箱立即出现在列表中。点「打开画面」登录。即使尚未完成登录就结束接管，
+   也可以从列表继续。列表中有记录只表示已保存账号，登录状态由网站决定。
+3. 同一邮箱只占一行。显示器图标打开最近使用的网站，「更多操作」可切换到其他已保存的网站。
+   旧版 ChatGPT 或 Google 资料如果只有哈希目录，没有对应的账号记录，用原邮箱和原网站再点一次
+   「手动登录」即可关联。旧版已经清理的临时资料无法恢复。
 
-- Claude 模式可选填邮箱（会预填进登录框，不自动提交）和代理池里的代理；浏览器经该代理登录，
-  取到的 sk 也绑定该代理。ChatGPT 和 Google 模式要求填写对应账号邮箱，并使用所选代理。
-- Claude 模式可在接管画面里自己完成登录（收码、过 hCaptcha 都手动）。接管期间面板每 5 秒读取一次
-  浏览器的 `sessionKey` Cookie，也可点「提取 sk」立即读取；点「结束接管」前也会再取一次。
-- 读到新的 sk 会先做存活检测并向 claude.ai 查询账号邮箱：已失效的不入库；否则以查到的邮箱
-  新建账号（邮箱已存在则更新其 sessionKey），查不到时用填写的邮箱，都没有时用
-  `sk-…@sk-import.local` 占位标识。实际登录邮箱与填写的不同时会提示。
-- 入库后接管会话即归属该账号，可继续使用「重新自动登录」等功能。
-- 普通接管里手动重新登录后，新的 sk 同样会被自动取出并回写。
-- ChatGPT 和 Google 模式不读取或保存 Claude `sessionKey`，结束后重新用同一邮箱启动会复用原浏览器资料。
+Claude 额外支持同步 `sessionKey`。账号页在接管期间每 5 秒检查一次，点「结束接管」前再检查一次。
+失效的凭据不会写入数据库。检测到切换账号时，凭据按实际邮箱保存，混用的 Claude 资料会在关窗后清理。
+ChatGPT 和 Google 接管不调用 Claude 凭据接口。
 
 ## Android 模拟器（每个账号一台，走账号代理）
 
@@ -447,8 +437,7 @@ uv run main.py --login-timeout 0
 **注册与接管使用正式版 Google Chrome Stable（Playwright `channel="chrome"`）。**
 Docker 镜像安装 Google 官方的稳定版软件包，不再包含 Chrome for Testing；浏览器版本
 固定在发布镜像内，运行期间不会自动更新。CLI 也可直接使用系统中已安装的 Chrome Stable。
-现有账号的独立浏览器资料继续保留，Claude 手动登录仍使用临时资料；ChatGPT 和 Google 手动登录
-使用各自的持久化资料目录。
+手动登录与列表接管均使用持久化的 Chrome 资料。
 启动时去掉了 `--enable-automation`（否则 `navigator.webdriver=true`）和 Blink 自动化特征，
 配了代理时浏览器时区按代理出口 IP 对齐，并禁止 WebRTC 走代理以外的 UDP（防真实 IP 泄漏）。
 WebRTC 使用 Chromium 的 `--webrtc-ip-handling-policy=disable_non_proxied_udp`；

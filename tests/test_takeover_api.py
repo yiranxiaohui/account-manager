@@ -23,6 +23,8 @@ def _client(tmp_path, monkeypatch):
             self.notify = None
             self.external_auth = None
             self.passcodes = []
+        def available_profiles(self, email):
+            return []
         def start(self, *, email, session_key, proxy="", idle_timeout_s=900,
                   mode="account", login_email="", on_stage=None, notify=None):
             from server.takeover import TakeoverBusy
@@ -116,12 +118,14 @@ def test_takeover_requires_auth(tmp_path, monkeypatch):
     assert c.post("/api/takeover/start", json={"email": "a@x.com"}).status_code == 401
 
 
-def test_takeover_start_no_session_key_400(tmp_path, monkeypatch):
+def test_takeover_start_without_session_key_opens_browser(tmp_path, monkeypatch):
     save_config(tmp_path / "config.yaml", {"panel_password": "pw"})
     _seed_account(tmp_path, "a@x.com", session_key="")
     app = _client(tmp_path, monkeypatch)
     c = TestClient(app); _login(c)
-    assert c.post("/api/takeover/start", json={"email": "a@x.com"}).status_code == 400
+    response = c.post("/api/takeover/start", json={"email": "a@x.com"})
+    assert response.status_code == 200
+    assert response.json()["provider"] == "claude"
 
 
 def test_takeover_start_unknown_account_404(tmp_path, monkeypatch):
@@ -174,7 +178,9 @@ def test_streamed_start_reports_progress_and_terminal_result(tmp_path, monkeypat
         assert response.status_code == 200
         assert response.headers["content-type"] == "application/x-ndjson"
         assert [json.loads(line) for line in response.iter_lines()] == [
-            {"stage": "display"}, {"error": 500} if fail else {"ready": ready},
+            {"stage": "display"}, {"error": 500} if fail else {
+                "ready": {**ready, "mode": "account", "provider": "claude", "login_email": email},
+            },
         ]
 
 
