@@ -282,3 +282,18 @@ def test_explicit_proxy_failure_does_not_fall_back(real_router):
         with pytest.raises(httpx.HTTPError):
             client.get("http://sub.example.org/")
         assert client.get("http://other.test/").text == "A"
+
+
+def test_codex_http_inbound_routes_to_bound_socks_proxy():
+    if not shutil.which(os.getenv("ACCOUNT_MANAGER_XRAY_BIN", "xray")):
+        pytest.skip("设置 ACCOUNT_MANAGER_XRAY_BIN 以运行真实 Xray 测试")
+    with local_proxy(b"C") as proxy:
+        router = XrayRouter()
+        try:
+            router.start(http=True)
+            router.apply(proxy, [], {})
+            assert router.local_url.startswith("http://127.0.0.1:")
+            with httpx.Client(proxy=router.local_url, timeout=2, trust_env=False) as client:
+                assert client.get("http://offline.test/").text == "C"
+        finally:
+            router.stop()

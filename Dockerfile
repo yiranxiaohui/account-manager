@@ -76,6 +76,28 @@ RUN uv run --no-sync playwright install --with-deps chrome && \
     apt-get purge -y fonts-wqy-zenhei && \
     fc-cache -f && \
     rm -rf /var/lib/apt/lists/*
+# 使用官方 npm 平台包里的独立客户端，仅供账号页手动查询 Codex。
+ARG CODEX_VERSION=0.177.4
+ARG CODEX_SHA512_AMD64=0d1bc20aa46de24ac3013cb17046151c79e20ac846912943380c995e9d003ded72f45dd91650e734a6529c656d41550f86347f879b7819e4fc8c2a7f9149df17
+ARG CODEX_SHA512_ARM64=be39e4a4f7b466c4118094a29f782343ba719305f08cd2a5e890959dad5a013bab7a5cfbe9ece4b511af8e191963e4fc18afdb1ac8c588181502d397b759ccd5
+RUN set -eu; \
+    case "$(dpkg --print-architecture)" in \
+      amd64) pkg=x64; arch=x86_64; sha="$CODEX_SHA512_AMD64" ;; \
+      arm64) pkg=arm64; arch=aarch64; sha="$CODEX_SHA512_ARM64" ;; \
+      *) exit 1 ;; \
+    esac; \
+    curl -fsSL --retry 3 "https://registry.npmjs.org/@openai/codex/-/codex-$CODEX_VERSION-linux-$pkg.tgz" -o /tmp/codex.tgz; \
+    echo "$sha  /tmp/codex.tgz" | sha512sum -c -; \
+    tar -xOzf /tmp/codex.tgz "package/vendor/$arch-unknown-linux-musl/bin/codex" > /usr/local/bin/codex; \
+    chmod 0755 /usr/local/bin/codex; \
+    rm /tmp/codex.tgz; \
+    codex --version | grep -Fx "codex-cli $CODEX_VERSION"; \
+    mkdir -p /usr/share/doc/codex; \
+    cd /usr/share/doc/codex; \
+    curl -fsSL --retry 3 "https://raw.githubusercontent.com/openai/codex/rust-v$CODEX_VERSION/LICENSE" -o LICENSE; \
+    curl -fsSL --retry 3 "https://raw.githubusercontent.com/openai/codex/rust-v$CODEX_VERSION/NOTICE" -o NOTICE; \
+    echo "d17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc  LICENSE" | sha256sum -c -; \
+    echo "9d71575ecfd9a843fc1677b0efb08053c6ba9fd686a0de1a6f5382fd3c220915  NOTICE" | sha256sum -c -
 COPY account_manager/ ./account_manager/
 COPY server/ ./server/
 COPY serve.py main.py README.md ./

@@ -1,3 +1,4 @@
+import { CodexQuota } from "@/components/codex-quota";
 import { BrowserExit } from "@/components/browser-routing";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, m } from "motion/react";
@@ -328,6 +329,8 @@ const PLAN_ICON = {
   max_5x: Crown,
   max_20x: Crown,
   pro: Sparkles,
+  plus: Sparkles,
+  business: Building2,
   team: Building2,
   enterprise: Building2,
 };
@@ -1480,6 +1483,7 @@ export default function Accounts({ attach, running, navigate }) {
                 const noSk = a.session_key ? null : "该账号没有 sessionKey";
                 const site = browserSites[a.account_type];
                 const claude = isClaude(a);
+                const chatgpt = a.account_type === "chatgpt";
                 return (
                   <m.tr
                     key={key}
@@ -1526,9 +1530,14 @@ export default function Accounts({ attach, running, navigate }) {
                           </div>
                       </div>
                     </TableCell>
-                    <TableCell>{claude ? <PlanBadge acct={a} /> : <Dash />}</TableCell>
+                    <TableCell>{claude || chatgpt ? <PlanBadge acct={a} /> : <Dash />}</TableCell>
                     <TableCell>
-                      {claude ? <UsageCell acct={a} switching={usageSwitching.has(a.email)} onSwitchOrg={switchUsageOrg} /> : <Dash />}
+                      {chatgpt ? (
+                        <CodexQuota account={a} onUpdate={(fields) => setAccounts((list) =>
+                          list.map((row) => accountKey(row) === key ? { ...row, ...fields } : row))} />
+                      ) : claude ? (
+                        <UsageCell acct={a} switching={usageSwitching.has(a.email)} onSwitchOrg={switchUsageOrg} />
+                      ) : <Dash />}
                     </TableCell>
                     <TableCell>
                       {claude ? <LiveBadge status={a.check_status} checkedAt={a.checked_at} detail={a.check_detail} /> : <Dash />}

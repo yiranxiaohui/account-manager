@@ -1,4 +1,4 @@
-"""接管浏览器独享的 Xray。管理接口只使用私有目录内的 Unix socket。"""
+"""接管浏览器或 Codex 查询独享的 Xray。管理接口只使用私有目录内的 Unix socket。"""
 from __future__ import annotations
 
 import ipaddress
@@ -111,7 +111,7 @@ def routing_table(routes, pool, default_tag, tag_for):
 
 
 class XrayRouter:
-    """固定 SOCKS5 入口。先注册新出口，再用一次 AddRule 原子替换整张路由表。"""
+    """固定本机入口，浏览器使用 SOCKS5，Codex 使用 HTTP。先注册新出口，再用一次 AddRule 原子替换整张路由表。"""
 
     def __init__(self):
         self.binary = os.getenv("ACCOUNT_MANAGER_XRAY_BIN") or "xray"
@@ -126,18 +126,20 @@ class XrayRouter:
     def running(self):
         return self._process is not None and self._process.poll() is None
 
-    def start(self):
+    def start(self, *, http=False):
         try:
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
                 port = sock.getsockname()[1]
-            self.local_url = f"socks5://127.0.0.1:{port}"
+            scheme = "http" if http else "socks5"
+            self.local_url = f"{scheme}://127.0.0.1:{port}"
             config = {
                 "log": {"loglevel": "none"},
                 "api": {"tag": "api", "listen": str(self._socket),
                         "services": ["RoutingService", "HandlerService"]},
-                "inbounds": [{"listen": "127.0.0.1", "port": port, "protocol": "socks",
-                              "settings": {"auth": "noauth", "udp": False}}],
+                "inbounds": [{"listen": "127.0.0.1", "port": port,
+                              "protocol": "http" if http else "socks",
+                              "settings": {} if http else {"auth": "noauth", "udp": False}}],
                 # 即使路由未命中或还没加载，也只能落到拒绝出口。
                 "outbounds": [{"tag": "block", "protocol": "blackhole"}],
                 "routing": {"rules": [{"network": "tcp", "outboundTag": "block"}]},

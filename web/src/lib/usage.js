@@ -112,6 +112,10 @@ export function displayWindows(usage) {
 export function usageSortValue(acct, now = Date.now()) {
   const usage = parseUsage(acct.usage);
   if (!usage) return null;
+  if (usage.source === "codex") {
+    const active = usage.windows.filter((w) => !windowExpired(w, now));
+    return active.length ? Math.max(...active.map((w) => w.percent)) : null;
+  }
   const main = usage.windows.filter((w) => w.kind === "session" || w.kind === "weekly_all");
   if (main.length) return Math.max(...main.map((w) => windowPercent(w, now)));
   if (usage.windows.length) return Math.max(...usage.windows.map((w) => windowPercent(w, now)));
@@ -223,4 +227,19 @@ export function usageTooltip(acct, now = Date.now()) {
   if (usage.org_name) lines.push(`组织：${usage.org_name}`);
   if (acct.usage_checked_at) lines.push(`获取于 ${acct.usage_checked_at}`);
   return [...lines, ...otherLines].join("\n");
+}
+
+
+// Codex 展示剩余量。缺失和已重置的窗口不推算新额度。
+export function codexWindows(value, now = Date.now()) {
+  const usage = parseUsage(value);
+  return ["session", "weekly_all"].map((kind) => {
+    const w = usage?.windows.find((item) => item.kind === kind);
+    const label = kind === "session" ? "5 小时" : "每周";
+    if (!w) return { kind, label, text: "未提供", tone: "muted" };
+    if (windowExpired(w, now)) return { kind, label, text: "待刷新", tone: "muted", reset: "已重置" };
+    const remaining = 100 - windowPercent(w, now);
+    return { kind, label, remaining, text: `剩余 ${remaining}%`, tone: usageTone(w, now),
+      reset: resetIn(w.resets_at, now), resetsAt: w.resets_at };
+  });
 }

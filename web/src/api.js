@@ -66,6 +66,10 @@ async function takeoverStart(account, onStage) {
     headers: { "content-type": "application/json", accept: "application/x-ndjson" },
     body: JSON.stringify(accountRef(account)),
   });
+  return readProgress(response, onStage);
+}
+
+async function readProgress(response, onStage) {
   if (!response.ok || !response.headers.get("content-type")?.includes("application/x-ndjson")) {
     return j(response);
   }
@@ -75,12 +79,13 @@ async function takeoverStart(account, onStage) {
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (done) throw new Error("接管进度连接已中断");
+      if (done) throw new Error("进度连接已中断");
       const lines = (pending + decoder.decode(value, { stream: true })).split("\n");
       pending = lines.pop();
       for (const line of lines) {
+        if (!line.trim()) continue;
         const event = JSON.parse(line);
-        if (event.error) throw Object.assign(new Error("接管启动失败"), { status: event.error, body: event });
+        if (event.error) throw Object.assign(new Error(event.detail || "请求失败"), { status: event.error, body: event });
         if (event.ready) return event.ready;
         onStage?.(event.stage);
       }
@@ -121,6 +126,13 @@ export const api = {
   runDetail: (id) => fetch(`/api/runs/${id}`).then(j),
 
   listAccounts: () => fetch("/api/accounts").then(j),
+
+  codexUsage: (account, login, onStage, signal) =>
+    fetch(accountUrl(account, "/codex/usage", { login }), { method: "POST", signal })
+      .then((response) => readProgress(response, onStage)),
+
+  disconnectCodex: (account) =>
+    fetch(accountUrl(account, "/codex"), { method: "DELETE" }).then(j),
 
   importAccounts: (body) =>
     fetch("/api/accounts/import", {

@@ -26,6 +26,7 @@ jobs:
           chmod +x xray
           ./xray version
           echo "ACCOUNT_MANAGER_XRAY_BIN=$RUNNER_TEMP/xray" >> "$GITHUB_ENV"
+      - run: node --test web/tests/*.test.js
       - run: uv run pytest -q
   build:
     needs: test

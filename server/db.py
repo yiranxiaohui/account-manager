@@ -359,6 +359,18 @@ def update_account_check(conn, email, status, checked_at, account_type: str = "c
     return cur.rowcount > 0
 
 
+def set_codex_quota(conn, email, plan="", usage="", checked_at="") -> dict:
+    """套餐和用量来自同一次查询，按 ChatGPT 账号一次写入或一起清空。"""
+    fields = {"plan": plan, "usage": usage, "plan_checked_at": checked_at, "usage_checked_at": checked_at}
+    cur = conn.execute(
+        "UPDATE accounts SET plan=:plan, usage=:usage, plan_checked_at=:plan_checked_at, "
+        "usage_checked_at=:usage_checked_at WHERE email=:email AND account_type='chatgpt'",
+        {**fields, "email": email},
+    )
+    conn.commit()
+    return fields if cur.rowcount else {}
+
+
 def update_account_plan(conn, email, plan: str, plan_orgs: str, checked_at: str,
                         account_type: str = "claude") -> bool:
     """写入账号套餐（plan_orgs 为 JSON 文本），返回是否有行被更新。"""

@@ -8,6 +8,7 @@ from pathlib import Path
 from server import account_proxy, db
 from server.config_store import Config, load_config
 from server.browser_network import BrowserNetwork
+from server.codex_quota import CodexQuota
 from server.legacy_xray import migrate_register_proxy
 from server.runner import Runner
 from server.takeover import TakeoverManager
@@ -53,6 +54,7 @@ class AppState:
         else:
             self.secret = secrets.token_hex(32)
             secret_path.write_text(self.secret, encoding="utf-8")
+        self.codex = CodexQuota(self.data_dir)
         self.browser_network = BrowserNetwork(self.config)
         self.takeover = TakeoverManager(
             network=self.browser_network,

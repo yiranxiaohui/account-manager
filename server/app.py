@@ -10,7 +10,7 @@ import httpx
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from sse_starlette.sse import EventSourceResponse
 
@@ -28,6 +28,7 @@ from server import (
     sk_import, sub2api,
     sub2api_proxies,
 )
+from server.codex_quota import CodexError, login_events
 from server.config_store import CONFIG_LOCK, save_config, to_dict
 from server.deps import AppState, default_now
 from server.runner import RunnerBusy
@@ -436,8 +437,14 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
                 }
         return list(seen.values())
 
+    @app.exception_handler(CodexError)
+    async def codex_error(_request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=409)
+
     def _account_response(row):
         kind = row["account_type"]
+        if kind == "chatgpt":
+            row = {**row, "codex_connected": state.codex.home(row["email"]).is_dir()}
         return {**row, "browser_provider": kind, "browser_providers": [kind],
                 "text": _account_text(row)}
 
@@ -613,9 +620,12 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
         _guard_takeover_running(refs)
         refs = [(email, account_type) for email, account_type in refs
                 if db.get_account(state.conn, email, account_type) is not None]
-        for email, account_type in refs:
-            state.takeover.delete_profile(email, account_type)
-        deleted = db.delete_account_refs(state.conn, refs)
+        with state.codex.reserve(refs):
+            for email, account_type in refs:
+                if account_type == "chatgpt":
+                    state.codex.forget(email)
+                state.takeover.delete_profile(email, account_type)
+            deleted = db.delete_account_refs(state.conn, refs)
         for email, kind in refs:
             _drop_android_env(_android_key(email, kind))
         return {"ok": True, "deleted": deleted}
@@ -660,15 +670,19 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
         if new_email.lower() != email.lower():
             _guard_takeover_running([(email, account_type), (new_email, account_type)])
             _guard_android_running([(email, account_type), (new_email, account_type)])
-            try:
-                db.rename_account(state.conn, email, new_email, account_type)
-            except db.AccountExists:
-                raise HTTPException(status_code=409, detail="该邮箱已有同类型账号") from None
-            try:
-                state.takeover.rename_profile(email, new_email, account_type)
-            except (TakeoverBusy, OSError):
-                db.rename_account(state.conn, new_email, email, account_type)
-                raise HTTPException(status_code=409, detail="浏览器资料暂时无法迁移，邮箱未修改") from None
+            with state.codex.reserve([(email, account_type), (new_email, account_type)]):
+                try:
+                    db.rename_account(state.conn, email, new_email, account_type)
+                except db.AccountExists:
+                    raise HTTPException(status_code=409, detail="该邮箱已有同类型账号") from None
+                try:
+                    state.takeover.rename_profile(email, new_email, account_type)
+                except (TakeoverBusy, OSError):
+                    db.rename_account(state.conn, new_email, email, account_type)
+                    raise HTTPException(status_code=409, detail="浏览器资料暂时无法迁移，邮箱未修改") from None
+                if account_type == "chatgpt":
+                    db.set_codex_quota(state.conn, new_email)
+                    state.codex.forget(email)
             try:
                 state.android.rename_env(_android_key(email, account_type),
                                          _android_key(new_email, account_type))
@@ -707,9 +721,12 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
         _guard_takeover_running([(email, account_type)])
         if db.get_account(state.conn, email, account_type) is None:
             raise HTTPException(status_code=404, detail="账号不存在")
-        state.takeover.delete_profile(email, account_type)
-        if not db.delete_account(state.conn, email, account_type):
-            raise HTTPException(status_code=404, detail="账号不存在")
+        with state.codex.reserve([(email, account_type)]):
+            if account_type == "chatgpt":
+                state.codex.forget(email)
+            state.takeover.delete_profile(email, account_type)
+            if not db.delete_account(state.conn, email, account_type):
+                raise HTTPException(status_code=404, detail="账号不存在")
         _drop_android_env(_android_key(email, account_type))
         return {"ok": True}
 
@@ -761,6 +778,46 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
         except RunnerBusy:
             raise HTTPException(status_code=409, detail="已有任务在运行")
         return {"run_id": rid}
+
+    def _codex_account(email, account_type):
+        if _account_type(account_type) != "chatgpt":
+            raise HTTPException(status_code=400, detail="Codex 额度仅支持 ChatGPT 账号")
+        row = db.get_account(state.conn, email, "chatgpt")
+        if row is None:
+            raise HTTPException(status_code=404, detail="账号不存在")
+        return row
+
+    @app.post("/api/accounts/{email}/codex/usage")
+    async def codex_usage(email: str, account_type: str, login: bool = False,
+                          _=Depends(require_auth)):
+        row = _codex_account(email, account_type)
+        proxy = row.get("proxy") or ""
+        if pid := row.get("proxy_id"):
+            cfg = state.config()
+            if not any(p["id"] == pid and p.get("active", True) and p.get("url")
+                       for p in cfg.saved_proxies):
+                raise CodexError("账号绑定的代理已停用或不存在")
+            proxy = resolve_saved_proxy(cfg, pid)
+
+        async def query(notify):
+            with state.codex.reserve([(email, "chatgpt")]):
+                if not db.get_account(state.conn, email, "chatgpt"):
+                    raise CodexError("账号已被删除或改名")
+                plan, usage = await state.codex.query(email, proxy, login, notify)
+                fields = db.set_codex_quota(state.conn, email, plan, json.dumps(usage), state.now_fn())
+                return {**fields, "codex_connected": True}
+
+        if login:
+            return StreamingResponse(login_events(query), media_type="application/x-ndjson",
+                                     headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+        return await query(None)
+
+    @app.delete("/api/accounts/{email}/codex")
+    async def disconnect_codex(email: str, account_type: str, _=Depends(require_auth)):
+        with state.codex.reserve([(email, "chatgpt")]):
+            _codex_account(email, account_type)
+            state.codex.forget(email)
+            return {**db.set_codex_quota(state.conn, email), "codex_connected": False}
 
     @app.post("/api/accounts/{email}/check")
     async def account_check(email: str, account_type: str = "claude",

@@ -2,6 +2,14 @@
 
 export const PLAN_LABELS = {
   free: "Free",
+  go: "Go",
+  plus: "Plus",
+  prolite: "Pro Lite",
+  promax: "Pro Max",
+  business: "Business",
+  edu: "Edu",
+  edu_plus: "Edu Plus",
+  edu_pro: "Edu Pro",
   pro: "Pro",
   max: "Ultra / Max", // 有 claude_max 但分不出 20x / 5x
   max_5x: "Max", // 原 Max 5x，标识沿用 max_5x
@@ -17,6 +25,9 @@ const PLAN_TONES = {
   max_5x: "highlight",
   max_20x: "highlight",
   pro: "primary",
+  plus: "primary",
+  business: "info",
+  edu: "info",
   team: "info",
   enterprise: "info",
 };
@@ -43,7 +54,7 @@ export function planTone(plan) {
 
 // 套餐筛选：group 为 max / pro / team / free / none（未识别）
 export function matchPlan(plan, group) {
-  if (group === "none") return !plan || !PLAN_GROUPS[plan];
+  if (group === "none") return !plan || (!PLAN_GROUPS[plan] && !(plan in CODEX_PLANS));
   return PLAN_GROUPS[plan] === group;
 }
 
@@ -72,7 +83,11 @@ export function matchPlanFilter(plan, filter) {
 
 // 订阅下拉框的选项与每项数量；数量为 0 的「Ultra / Max 未区分」不显示（当前选中时除外）
 export function planFilterOptions(accounts, current = "all") {
-  return PLAN_FILTERS.map(([value, label]) => ({
+  const extra = Object.keys(CODEX_PLANS)
+    .filter((id) => current === id || accounts.some((acct) => acct.plan === id))
+    .map((id) => [id, planLabel(id)]);
+  const filters = [...PLAN_FILTERS.slice(0, -2), ...extra, ...PLAN_FILTERS.slice(-2)];
+  return filters.map(([value, label]) => ({
     value,
     label,
     count: value === "all"
@@ -93,8 +108,12 @@ const PLAN_RANK = {
   api: 1,
 };
 
+const CODEX_PLANS = {
+  go: 2.25, plus: 2.5, prolite: 2.75, promax: 3.5, business: 4, edu: 4, edu_plus: 4, edu_pro: 4,
+};
+
 export function planRank(plan) {
-  return PLAN_RANK[plan] || 0;
+  return PLAN_RANK[plan] || CODEX_PLANS[plan] || 0;
 }
 
 // plan_orgs 在库里是 JSON 文本；容错解析成数组（接口也可能已是数组）
