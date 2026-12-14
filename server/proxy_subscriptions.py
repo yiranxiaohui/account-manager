@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from account_manager import __version__
 from account_manager.console import log
 from server.config_store import CONFIG_LOCK, PROXY_SOURCE_SUBSCRIPTION, load_config, save_config
 from server.v2ray_subscription import ParsedNode, SubscriptionParseError, parse_subscription
@@ -500,7 +501,9 @@ class ProxySubscriptionManager:
 
     @staticmethod
     def _fetch(url: str) -> str:
-        with httpx.Client(follow_redirects=True, timeout=30, headers={"User-Agent": "account-manager proxy subscription"}) as client:
+        # Subscription providers can select the document format by User-Agent.
+        headers = {"User-Agent": f"AccountManager/{__version__} (Clash compatible)"}
+        with httpx.Client(follow_redirects=True, timeout=30, headers=headers) as client:
             response = client.get(url)
             response.raise_for_status()
             if len(response.content) > 10 * 1024 * 1024:

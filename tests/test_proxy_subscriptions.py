@@ -3,6 +3,9 @@ from __future__ import annotations
 import sys
 import textwrap
 
+import respx
+
+from account_manager import __version__
 from server.config_store import load_config, save_config
 from server.proxy_subscriptions import ProxySubscriptionManager
 
@@ -20,6 +23,15 @@ def _fake_xray(tmp_path):
     """), encoding="utf-8")
     path.chmod(0o755)
     return str(path)
+
+
+@respx.mock
+def test_fetch_advertises_clash_support_on_subscription_requests():
+    url = "https://sub.example/list"
+    route = respx.get(url).respond(200, text="proxies: []")
+
+    assert ProxySubscriptionManager._fetch(url) == "proxies: []"
+    assert route.calls.last.request.headers["User-Agent"] == f"AccountManager/{__version__} (Clash compatible)"
 
 
 def test_refresh_keeps_local_proxy_id_and_port(tmp_path):
