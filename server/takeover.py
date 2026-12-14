@@ -138,7 +138,8 @@ class TakeoverManager:
     def __init__(self, *, now_fn, launcher=None, browser_fn=None,
                  wait_display_fn=None, wait_web_fn=None, window_fitter_fn=None,
                  clear_display_fn=None, initialize_display_fn=None,
-                 profiles_dir=None, display=":100", web_port=14500):
+                 profiles_dir=None, display=":100", web_port=14500, network=None):
+        self._network = network
         self.now_fn = now_fn
         self.launcher = launcher or ProcessLauncher()
         self._browser_fn = browser_fn
@@ -213,6 +214,8 @@ class TakeoverManager:
             }
             if self._active:
                 result["account_type"] = self._account_type
+                if self._network:
+                    result["routing"] = self._network.status()
             return result
 
     def external_auth_state(self, *, refresh: bool = True) -> dict | None:
@@ -285,13 +288,13 @@ class TakeoverManager:
                 "mode": self._mode,
                 "email": self._email,
                 "login_email": self._login_email,
-                "proxy": self._proxy,
+                "proxy": self._network.bound_url() if self._network else self._proxy,
                 "saved_key": self._saved_key,
                 "rejected_keys": set(self._rejected_keys),
                 "account_type": self._account_type,
             }
 
-    def start(self, *, email, session_key, proxy="", idle_timeout_s=900,
+    def start(self, *, email, session_key, proxy="", proxy_id="", idle_timeout_s=900,
               mode="account", login_email="",
               on_stage=None, notify=None) -> dict:
         report = on_stage or (lambda stage: None)
@@ -342,10 +345,17 @@ class TakeoverManager:
                     self._profile_dir.parent.chmod(0o700)
                     if (self._profile_dir / PROFILE_DISCARD_MARKER).exists():
                         shutil.rmtree(self._profile_dir)
+                network_options = {}
+                if self._network:
+                    report("network")
+                    network_options["router_url"] = self._network.start(
+                        email or login_email or "", provider, proxy_id, proxy,
+                    )
                 self._browser = self._browser_executor.submit(
                     self._browser_fn,
                     session_key=session_key,
                     proxy=proxy,
+                    **network_options,
                     display=self.display,
                     login_email=login_email,
                     **({"provider": mode} if mode in PROFILE_ONLY_PROVIDERS else {}),
@@ -380,7 +390,8 @@ class TakeoverManager:
             )
             self._idle_timeout_s = float(idle_timeout_s)
             self._arm_idle_timer_locked()
-            return {"email": email, "started_at": self._started_at}
+            return {"email": email, "started_at": self._started_at,
+                    **({"routing": self._network.status()} if self._network else {})}
 
     def _arm_idle_timer_locked(self) -> None:
         if self._timer is not None:
@@ -457,6 +468,8 @@ class TakeoverManager:
                 # 标记落盘，异常退出后也不会再次复用混合了两个账号的资料。
                 (self._profile_dir / PROFILE_DISCARD_MARKER).touch(mode=0o600)
             self._email = email
+            if self._network:
+                self._network.set_owner(email, self._account_type)
             self._saved_key = session_key
 
     def profile_path(self, email: str, *, provider="claude") -> Path | None:
@@ -563,6 +576,8 @@ class TakeoverManager:
                     browser.close()
             except Exception as exc:  # noqa: BLE001
                 console.log(f"关闭接管浏览器失败：{exc}")
+        if self._network:
+            self._network.stop()
         if browser_executor is not None:
             browser_executor.shutdown(wait=True, cancel_futures=True)
         if profile_dir is not None:

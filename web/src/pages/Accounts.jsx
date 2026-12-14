@@ -1,3 +1,4 @@
+import { BrowserExit } from "@/components/browser-routing";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, m } from "motion/react";
 import { toast } from "sonner";
@@ -1069,6 +1070,7 @@ export default function Accounts({ attach, running, navigate }) {
         403: "接管功能已禁用",
         404: "账号不存在",
         409: "已有接管会话，请先结束",
+        422: e.body?.detail || "接管网络启动失败",
       }[e.status] || (e.status ? `启动接管失败（${e.status}）` : "连接中断，未能确认接管状态");
       toast.error(message, {
         id,
@@ -1332,6 +1334,10 @@ export default function Accounts({ attach, running, navigate }) {
               }
             >
               {takeover.started_at && <span className="block">就绪时间 {fmtDateTime(takeover.started_at)}</span>}
+              {takeover.routing && <BrowserExit
+                key={JSON.stringify([takeover.account_type, takeover.email, takeover.started_at, takeover.routing.proxy_id])}
+                takeover={takeover} proxies={proxies} onChange={refreshLists}
+              />}
               <ExternalAuthNotice
                 state={takeover.external_auth}
                 since={takeover.started_at}

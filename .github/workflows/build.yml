@@ -15,6 +15,17 @@ jobs:
           python-version: "3.13"
       - run: uv sync --frozen
       - run: uv run playwright install --with-deps --force chrome
+      - name: Install the pinned Xray binary for offline routing tests
+        run: |
+          version="$(sed -n 's/^ARG XRAY_VERSION=//p' Dockerfile)"
+          sha="$(sed -n 's/^ARG XRAY_SHA256_AMD64=//p' Dockerfile)"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 "https://github.com/XTLS/Xray-core/releases/download/v${version}/Xray-linux-64.zip" -o xray.zip
+          echo "$sha  xray.zip" | sha256sum --check
+          unzip -p xray.zip xray > xray
+          chmod +x xray
+          ./xray version
+          echo "ACCOUNT_MANAGER_XRAY_BIN=$RUNNER_TEMP/xray" >> "$GITHUB_ENV"
       - run: uv run pytest -q
   build:
     needs: test

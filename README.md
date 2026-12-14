@@ -48,13 +48,17 @@ docker compose up -d
 
 面板里改的设置会写回 `config.yaml`，接口和日志里 AnyMail Key 等敏感字段做了脱敏。
 
-镜像内置 Xray 供「机场订阅」节点转换使用。升级旧版时，如果注册代理仍是 `socks5h://127.0.0.1:10808`，启动时会按旧的 `data/xray/config.json` 自动改回原 SOCKS5 上游；上游不是 SOCKS5 或文件缺失时保持原值并在日志提示，需在设置页重新填写。旧配置迁移后仍可删除旧的 `data/xray/config.json`，但请保留订阅功能生成的 `data/xray/proxy-subscriptions-xray.json`。
+镜像内置 Xray，供机场订阅和接管浏览器分别启动独立进程。升级旧版时，如果注册代理仍是 `socks5h://127.0.0.1:10808`，启动时会按旧的 `data/xray/config.json` 自动改回原 SOCKS5 上游；上游不是 SOCKS5 或文件缺失时保持原值并在日志提示，需在设置页重新填写。旧配置迁移后仍可删除旧的 `data/xray/config.json`，但请保留订阅功能生成的 `data/xray/proxy-subscriptions-xray.json`。
 
-带认证的 SOCKS5 由本地中继完成认证，目标域名交给上游解析。单次连接尝试（含 DNS、TCP、认证与 CONNECT）最多 5 秒，全部重试及退避共用 12 秒预算；错误日志会标明失败阶段。客户端断开或接管停止时，排队和握手会取消；已建立的隧道不会因短暂无数据而被回收，以免截断等待中的响应或 SSE。
+注册流程使用原有的本地 SOCKS5 中继，仍由 `RELAY_MAX_UPSTREAM` 控制并发，默认 16。
 
-每个中继的并发由环境变量控制：注册/检测使用 `RELAY_MAX_UPSTREAM`，浏览器接管使用 `TAKEOVER_MAX_UPSTREAM`，默认均为 16。槽位占满时最多排队 30 秒，再返回明确错误。设置为 3 容易被长连接占满；应按节点实际容量调整，握手超时本身不能证明节点只有 3～4 条并发。
+### 接管浏览器的 Xray 路由
 
-中继无法区分空闲与活动隧道，而 Chromium 默认会把访问过的站点的空闲长连接留在连接池里，直到自己的每代理上限（远大于 16）满了才关。接管浏览器因此在 profile 的 `Local State` 中把 Chromium 的每代理连接上限设为 `TAKEOVER_MAX_UPSTREAM` 的 3/4（WebSocket 为 1/4，均最少 6），由浏览器关闭最久未用的空闲连接腾出槽位；否则连续打开几个站点后，新站点（例如 SSO 跳转的 `api.workos.com`）会排队 30 秒后报 `ERR_SOCKS_CONNECTION_FAILED`。这些设置只合并相关字段，保留浏览器原有资料。`TAKEOVER_MAX_UPSTREAM` 不宜低于 8。
+- 在「账号管理」启动接管后，接管提示条会显示 **Xray 默认出口**。选择代理池中的节点并点击「测试并切换」，测试通过后更新当前账号的绑定。编辑账号和批量设置代理也会同步切换，账号按邮箱和网站类型区分。测试失败时保留原绑定。切换为直连需要明确选择「不使用代理」。
+- 在「代理池 → 接管路由」添加和排序规则。内置拦截优先，随后从上到下匹配第一条自定义规则。可以拦截、跟随账号或选择固定代理。精确域名只匹配自身，域名规则也匹配子域名。IP 和 CIDR 只匹配直接请求的 IP，域名原样交给上游。没有匹配时跟随账号。
+- 规则对所有接管浏览器共用，保存到 `config.yaml` 的 `takeover.routes`。保存规则、切换账号代理及修改池中地址对**新连接**生效。HTTP 长连接和 WebSocket 可能继续使用原出口，需重新建立连接。代理故障或订阅节点停用时不会自动直连。浏览器进程的时区在启动时确定。
+- 接管支持 SOCKS5、SOCKS5H、HTTP 和 HTTPS 上游。使用 SOCKS4 的账号需先更换节点。订阅节点继续使用各自的本地 SOCKS5 端口。配置只影响接管浏览器，注册、Android 和后台任务沿用各自的网络配置。
+- 非容器环境需要安装与 Dockerfile 一致的 Xray，放在 `PATH` 中或设置 `ACCOUNT_MANAGER_XRAY_BIN`。每次接管使用独立的本地 SOCKS5 入口，管理接口只监听私有目录中的 Unix socket，结束接管时一并关闭。`TAKEOVER_MAX_UPSTREAM` 继续用于计算 Chrome 的连接池大小，Xray 不使用原 Python 中继的并发队列。
 
 ### 账号管理（增删改查）
 

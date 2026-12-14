@@ -25,7 +25,7 @@ def _client(tmp_path, monkeypatch):
             self.passcodes = []
         def available_profiles(self, email):
             return []
-        def start(self, *, email, session_key, proxy="", idle_timeout_s=900,
+        def start(self, *, email, session_key, proxy="", proxy_id="", idle_timeout_s=900,
                   mode="account", login_email="", on_stage=None, notify=None):
             from server.takeover import TakeoverBusy
             if self._running:

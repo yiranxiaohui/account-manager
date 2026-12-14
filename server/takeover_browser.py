@@ -23,6 +23,7 @@ from account_manager.browser import (
     fill_email,
     hcaptcha_visible,
     launch_chromium,
+    lookup_timezone,
     open_login,
     open_magic_link,
     wait_code_screen,
@@ -386,6 +387,7 @@ def _sync_session_key(context, session_key: str) -> None:
 
 
 def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = ":100",
+                          router_url: str = "",
                           login_email: str = "", profile_dir=None, on_stage=None,
                           notify: dict | None = None, provider: str = "claude"):
     """在指定 X display 上打开账号的 Chrome 资料，返回带 .close() 的句柄。
@@ -396,12 +398,16 @@ def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = "
     已访问站点的空闲长连接，而不是让新连接在中继里排队到超时。
     """
     report = on_stage or (lambda stage: None)
-    report("network")
     max_upstream = takeover_max_upstream()
-    proxy_options, relay, timezone = build_proxy_options(
-        proxy or None, max_upstream=max_upstream,
-        deny_hosts=TAKEOVER_DENY_HOSTS,
-    )
+    if router_url:
+        proxy_options, relay = {"server": router_url}, None
+        timezone = lookup_timezone(router_url) if proxy else None
+    else:
+        report("network")
+        proxy_options, relay, timezone = build_proxy_options(
+            proxy or None, max_upstream=max_upstream,
+            deny_hosts=TAKEOVER_DENY_HOSTS,
+        )
     pool_limits = browser_proxy_pool_limits(max_upstream)
     if relay is not None and max_upstream < MIN_SAFE_TAKEOVER_MAX_UPSTREAM:
         log(

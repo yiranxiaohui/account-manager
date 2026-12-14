@@ -11,6 +11,7 @@ register:
   auto_login: true
   code_regex: ""
 takeover:
+  routes: []             # 浏览器接管路由，按顺序匹配。未命中时使用账号绑定的代理。
   enabled: true          # 是否允许 Selkies 网页免密接管（需通过 HTTPS 打开面板）
   idle_timeout_min: 15   # 接管页关闭/断网多少分钟后自动结束
 android:

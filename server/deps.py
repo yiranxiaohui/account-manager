@@ -7,6 +7,7 @@ from pathlib import Path
 
 from server import account_proxy, db
 from server.config_store import Config, load_config
+from server.browser_network import BrowserNetwork
 from server.legacy_xray import migrate_register_proxy
 from server.runner import Runner
 from server.takeover import TakeoverManager
@@ -52,7 +53,9 @@ class AppState:
         else:
             self.secret = secrets.token_hex(32)
             secret_path.write_text(self.secret, encoding="utf-8")
+        self.browser_network = BrowserNetwork(self.config)
         self.takeover = TakeoverManager(
+            network=self.browser_network,
             now_fn=now_fn, profiles_dir=self.data_dir / "browser-profiles",
         )
         self.android = AndroidManager(self.data_dir, now_fn=now_fn)
@@ -60,7 +63,7 @@ class AppState:
             self.data_dir,
             self.config_path,
             now_fn=now_fn,
-            usage_fn=lambda: db.proxy_usage(self.conn),
+            usage_fn=self.proxy_references,
             reconcile_fn=self.reconcile_account_proxies,
         )
 
@@ -71,5 +74,14 @@ class AppState:
         """代理地址 → （代理池条目 id，条目地址）；代理池里没有时自动加入。"""
         return account_proxy.bind_url(self.config_path, url, label=label)
 
+    def proxy_references(self):
+        usage = db.proxy_usage(self.conn)
+        for rule in self.config().takeover_routes:
+            if pid := rule.get("proxy_id"):
+                usage[pid] = usage.get(pid, 0) + 1
+        return usage
+
     def reconcile_account_proxies(self) -> dict:
-        return account_proxy.reconcile(self.conn, self.config_path)
+        result = account_proxy.reconcile(self.conn, self.config_path)
+        self.browser_network.refresh()
+        return result

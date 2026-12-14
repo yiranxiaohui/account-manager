@@ -1,3 +1,4 @@
+import { RoutingSheet } from "@/components/browser-routing";
 import { accountKey, browserSites } from "@/lib/account";
 import { useEffect, useMemo, useState } from "react";
 import { m } from "motion/react";
@@ -13,6 +14,7 @@ import {
   Plus,
   RefreshCw,
   Rss,
+  Route,
   Search,
   SearchX,
   Server,
@@ -155,6 +157,8 @@ export default function Proxies({ navigate }) {
   const [edit, setEdit] = useState({ open: false, entry: null });
   const [importOpen, setImportOpen] = useState(false);
   const [subscriptionOpen, setSubscriptionOpen] = useState(false);
+  const [routingOpen, setRoutingOpen] = useState(false);
+  const [routes, setRoutes] = useState([]);
   const [confirm, setConfirm] = useState(null); // {title, description, onConfirm}
   const [missing, setMissing] = useState(() => new Set());
   const [syncing, setSyncing] = useState(false);
@@ -165,6 +169,7 @@ export default function Proxies({ navigate }) {
     try {
       const [cfg, used] = await Promise.all([api.getConfig(), api.proxyUsage()]);
       setItems(cfg.saved_proxies || []);
+      setRoutes(cfg.takeover_routes || []);
       setSub2apiBase(normalizeBase(cfg.sub2api_base_url));
       setUsage(used.usage || {});
       setUsageAccounts(used.accounts || {});
@@ -372,6 +377,9 @@ export default function Proxies({ navigate }) {
                 <RefreshCw className={cn(syncing && "animate-spin")} /> 同步 sub2api
               </TipButton>
             )}
+            <Button variant="outline" onClick={() => setRoutingOpen(true)} disabled={busy || loading}>
+              <Route /> 接管路由{routes.length ? `（${routes.length}）` : ""}
+            </Button>
             <Button variant="outline" onClick={() => setSubscriptionOpen(true)} disabled={busy}>
               <Rss /> 机场订阅
             </Button>
@@ -580,6 +588,8 @@ export default function Proxies({ navigate }) {
         )}
       </Card>
 
+      {routingOpen && <RoutingSheet initial={routes} proxies={items}
+        onSaved={setRoutes} onClose={() => setRoutingOpen(false)} />}
       <ProxyEditDialog
         open={edit.open}
         entry={edit.entry}

@@ -35,6 +35,7 @@ from server.takeover import PROFILE_ONLY_PROVIDERS, TakeoverBusy, TakeoverError
 from server.android import AndroidBusy, AndroidError
 from server.android_sdk import InstallError as AndroidInstallError
 from server.proxy_subscriptions import ProxySubscriptionError
+from server.xray_router import RoutingError
 
 WEB_DIST = Path(__file__).resolve().parent.parent / "web" / "dist"
 
@@ -61,7 +62,10 @@ async def _takeover_start_events(start):
         try:
             info = start(on_stage=lambda stage: send({"stage": stage}))
         except HTTPException as exc:
-            send({"error": exc.status_code})
+            event = {"error": exc.status_code}
+            if exc.status_code == 422:
+                event["detail"] = exc.detail
+            send(event)
         else:
             send({"ready": info})
 
@@ -148,15 +152,24 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
 
     @app.put("/api/config")
     async def put_config(request: Request, _=Depends(require_auth_or_bootstrap)):
-        body = await request.json()
+        body = await _json_object(request)
+        return await asyncio.to_thread(_put_config, body)
+
+    def _put_config(body):
         with CONFIG_LOCK:
-            if isinstance(body, dict) and isinstance(body.get("saved_proxies"), list):
+            if isinstance(body.get("saved_proxies"), list):
                 _guard_proxy_removal(body["saved_proxies"])
+            update_network = "saved_proxies" in body or "takeover_routes" in body
             try:
-                cfg = save_config(state.config_path, body)
+                cfg = save_config(
+                    state.config_path, body,
+                    before_write=state.browser_network.refresh if update_network else None,
+                )
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from None
-            if isinstance(body, dict) and "saved_proxies" in body:
+            except RoutingError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
+            if "saved_proxies" in body:
                 # 代理池里改了地址时，已绑定的账号跟着用新地址
                 if state.reconcile_account_proxies().get("created"):
                     cfg = state.config()
@@ -607,6 +620,12 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
             _drop_android_env(_android_key(email, kind))
         return {"ok": True, "deleted": deleted}
 
+    async def _save_binding(refs, proxy_id, url, write):
+        try:
+            return await asyncio.to_thread(state.browser_network.update_binding, refs, proxy_id, url, write)
+        except RoutingError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+
     @app.post("/api/accounts/batch-proxy")
     async def accounts_batch_proxy(request: Request, _=Depends(require_auth)):
         """批量更换代理。body: {accounts: [{email, account_type}], proxy_id: "代理池条目 id" | ""}。"""
@@ -615,7 +634,10 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
         if "proxy_id" not in body:
             raise HTTPException(status_code=400, detail="请选择代理池中的代理")
         proxy_id, url = _resolve_account_proxy(body["proxy_id"])
-        updated = db.set_account_refs_proxy(state.conn, refs, proxy_id, url)
+        updated = await _save_binding(
+            refs, proxy_id, url,
+            lambda: db.set_account_refs_proxy(state.conn, refs, proxy_id, url),
+        )
         return {"ok": True, "updated": updated}
 
     @app.patch("/api/accounts/{email}")
@@ -653,7 +675,14 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
             except (AndroidBusy, AndroidInstallError, OSError) as exc:
                 log(f"迁移 {email} 的 Android 环境失败：{exc}")
         if fields:
-            db.update_account_fields(state.conn, new_email, fields, account_type)
+            def write():
+                return db.update_account_fields(state.conn, new_email, fields, account_type)
+
+            if proxy_fields:
+                await _save_binding([(email.lower(), account_type)], proxy_fields["proxy_id"],
+                                    proxy_fields["proxy"], write)
+            else:
+                write()
         row = db.get_account(state.conn, new_email, account_type)
         return _account_response(row)
 
@@ -885,6 +914,7 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
                 info = state.takeover.start(
                     email=email, mode=mode, login_email=email if not session_key else "",
                     session_key=session_key, proxy=proxy,
+                    proxy_id=proxy_id or (row or {}).get("proxy_id") or "",
                     idle_timeout_s=cfg.takeover_idle_timeout_min * 60,
                     notify=_external_auth_notify(cfg, email), **kwargs,
                 )
@@ -904,6 +934,8 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
             except HTTPException:
                 raise
             except Exception as exc:  # noqa: BLE001
+                if isinstance(exc.__cause__, RoutingError):
+                    raise HTTPException(status_code=422, detail=str(exc.__cause__)) from None
                 raise HTTPException(status_code=500, detail=f"启动接管失败：{exc}")
 
         if "application/x-ndjson" in request.headers.get("accept", ""):
@@ -954,19 +986,19 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
                 or sk_import.placeholder_email(session_key)
             )
             now = state.now_fn()
-            # 接管代理来自代理池（手动登录所选 / 账号已绑定的），入库时一并绑定条目 id。
-            proxy_id = ""
-            if proxy:
-                try:
-                    proxy_id, proxy = await asyncio.to_thread(
-                        state.bind_proxy_url, proxy, label=account_proxy.LABEL_TAKEOVER,
-                    )
-                except ValueError:
-                    pass  # 地址无法放进代理池（旧数据）：照旧保存，等用户改选
             account_type = _claude_type(ctx["account_type"])
             existing = db.get_account(state.conn, email, account_type)
             created = existing is None
             if created:
+                # 仅新建时需要绑定。已有账号的代理可能在检测期间发生变更。
+                proxy_id = ""
+                if proxy:
+                    try:
+                        proxy_id, proxy = await asyncio.to_thread(
+                            state.bind_proxy_url, proxy, label=account_proxy.LABEL_TAKEOVER,
+                        )
+                    except ValueError:
+                        pass  # 旧数据地址无效时保留原值
                 db.upsert_account(
                     state.conn, email, email.split("@", 1)[1], "", "", None, "success",
                     session_key=session_key, proxy=proxy, proxy_id=proxy_id, created_at=now,
@@ -974,11 +1006,8 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
                 )
             else:
                 email = existing["email"]
-                fields = {"session_key": session_key}
-                if proxy:
-                    fields["proxy"] = proxy
-                    fields["proxy_id"] = proxy_id
-                db.update_account_fields(state.conn, email, fields, account_type)
+                # 已有账号由编辑/手动启动明确绑定，异步结果不能回写过期的代理。
+                db.update_account_fields(state.conn, email, {"session_key": session_key}, account_type)
             db.update_account_check(state.conn, email, check_status, now, account_type)
             account_plan.record(state.conn, email, probed.orgs, now, account_type)
             state.takeover.mark_saved(email=email, session_key=session_key)

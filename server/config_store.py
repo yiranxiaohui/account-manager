@@ -7,6 +7,8 @@ from pathlib import Path
 
 import yaml
 
+from server.xray_router import validate_routes
+
 REDACTED = "••••"
 # 读-改-写 config.yaml 的串行锁：面板保存与后台合并（如从 sub2api 导入代理）
 # 可能并发，不加锁会互相覆盖。可重入，调用方可在外层持锁后再调 save_config。
@@ -33,6 +35,7 @@ class Config:
     xui_nodes: tuple = ()
     takeover_enabled: bool = True
     takeover_idle_timeout_min: int = 15
+    takeover_routes: tuple = ()
     # Android 模拟器：画面页关闭后多久自动停止（分钟，<=0 表示不自动停止）。
     android_idle_timeout_min: int = 30
     # 外部 SSO / 多因素验证（Duo 等）：需要人确认时最多等多久（秒）。
@@ -95,6 +98,7 @@ def load_config(path: Path) -> Config:
         xui_port_max=int(pr[1]),
         xui_nodes=nodes,
         takeover_enabled=bool(tk.get("enabled", True)),
+        takeover_routes=validate_routes(tk.get("routes", [])),
         takeover_idle_timeout_min=int(tk.get("idle_timeout_min", 15)),
         android_idle_timeout_min=int(ad.get("idle_timeout_min", 30)),
         external_auth_timeout_s=int(ea.get("timeout_s", 900)),
@@ -133,13 +137,13 @@ _FIELD_MAP = {
 }
 
 
-def save_config(path: Path, updates: dict) -> Config:
+def save_config(path: Path, updates: dict, *, before_write=None) -> Config:
     with CONFIG_LOCK:
-        return _save_config(path, updates)
+        return _save_config(path, updates, before_write)
 
 
-def _save_config(path: Path, updates: dict) -> Config:
-    cfg = load_config(path)
+def _save_config(path: Path, updates: dict, before_write=None) -> Config:
+    original = cfg = load_config(path)
     # 密码/密钥留空 = 不修改
     clean = dict(updates)
     for secret in ("panel_password", "anymail_api_key", "api_key", "sub2api_admin_key"):
@@ -153,6 +157,13 @@ def _save_config(path: Path, updates: dict) -> Config:
     incoming_proxies = clean.pop("saved_proxies", None)
     if "saved_proxies" in updates:
         cfg = replace(cfg, saved_proxies=validate_saved_proxies(incoming_proxies))
+    if "takeover_routes" in clean:
+        routes = validate_routes(clean.pop("takeover_routes"), cfg.saved_proxies)
+        cfg = replace(cfg, takeover_routes=routes)
+    if "saved_proxies" in updates:
+        keep = {item["id"] for item in cfg.saved_proxies}
+        if any(r.get("proxy_id") and r["proxy_id"] not in keep for r in cfg.takeover_routes):
+            raise ValueError("代理仍被接管路由引用，请先修改路由规则")
     incoming_nodes = clean.pop("xui_nodes", None)
     cfg = replace(cfg, **{k: v for k, v in clean.items() if k in _FIELD_MAP})
     cfg = replace(cfg, **xui_scalar)
@@ -170,6 +181,7 @@ def _save_config(path: Path, updates: dict) -> Config:
                  "external_auth": {}}
     for field, (section, key) in _FIELD_MAP.items():
         out[section][key] = getattr(cfg, field)
+    out["takeover"]["routes"] = list(cfg.takeover_routes)
     out["register"]["proxies"] = [dict(p) for p in cfg.saved_proxies]
     out["xui"] = {
         "enabled": cfg.xui_enabled,
@@ -178,8 +190,15 @@ def _save_config(path: Path, updates: dict) -> Config:
         "nodes": [dict(n) for n in cfg.xui_nodes],
     }
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_text(yaml.safe_dump(out, allow_unicode=True, sort_keys=False),
-                          encoding="utf-8")
+    text = yaml.safe_dump(out, allow_unicode=True, sort_keys=False)
+    if before_write:
+        before_write(cfg)
+    try:
+        Path(path).write_text(text, encoding="utf-8")
+    except OSError:
+        if before_write:
+            before_write(original)
+        raise
     return cfg
 
 
@@ -187,6 +206,7 @@ def to_dict(cfg: Config) -> dict:
     d = {f: getattr(cfg, f) for f in _FIELD_MAP}
     # sub2api 管理员 Key 只回显占位符；保存时占位符 = 不修改
     d["sub2api_admin_key"] = REDACTED if cfg.sub2api_admin_key else ""
+    d["takeover_routes"] = list(cfg.takeover_routes)
     d["saved_proxies"] = [dict(p) for p in cfg.saved_proxies]
     d["xui_enabled"] = cfg.xui_enabled
     d["xui_expiry_days"] = cfg.xui_expiry_days

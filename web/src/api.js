@@ -80,7 +80,7 @@ async function takeoverStart(account, onStage) {
       pending = lines.pop();
       for (const line of lines) {
         const event = JSON.parse(line);
-        if (event.error) throw Object.assign(new Error("接管启动失败"), { status: event.error });
+        if (event.error) throw Object.assign(new Error("接管启动失败"), { status: event.error, body: event });
         if (event.ready) return event.ready;
         onStage?.(event.stage);
       }
