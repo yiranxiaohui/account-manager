@@ -28,6 +28,8 @@ class ParsedNode:
     name: str
     protocol: str
     outbound: dict
+    pin_tls: bool = False
+    legacy_node_id: str = ""
 
 
 def _text(value, default="") -> str:
@@ -219,10 +221,12 @@ def _outbound_from_trojan(parts, name: str, source: dict | None = None) -> tuple
     if not password:
         raise SubscriptionParseError("Trojan 节点缺少密码")
     query = _query(parts.query)
+    # Trojan implies TLS. Select it before parsing SNI, ALPN and certificate policy.
+    if not query.get("security") and not source.get("security") and not source.get("reality-opts"):
+        query["security"] = "tls"
     stream = _network_stream(source, query)
     if not stream.get("security"):
-        stream["security"] = "tls"
-        stream["tlsSettings"] = {}
+        stream.update(_tls_stream({**query, "security": "tls"}, network=stream["network"], source=source))
     return "trojan", {
         "protocol": "trojan",
         "settings": {"servers": [{"address": host, "port": port, "password": password}]},
@@ -322,7 +326,7 @@ def _from_clash(item: dict, default_name: str) -> tuple[str, dict, str]:
     if kind == "trojan":
         host, port = _server(item)
         host_text = f"[{host}]" if ":" in host else host
-        fake = urlsplit(f"trojan://{quote(_text(item.get('password')))}@{host_text}:{port}")
+        fake = urlsplit(f"trojan://{quote(_text(item.get('password')), safe='')}@{host_text}:{port}")
         protocol, outbound = _outbound_from_trojan(fake, name, item)
         return protocol, outbound, name
     if kind in {"ss", "shadowsocks"}:
@@ -352,7 +356,17 @@ def _node_id(outbound: dict) -> str:
 
 
 def _node(protocol: str, outbound: dict, name: str) -> ParsedNode:
-    return ParsedNode(_node_id(outbound), name[:120], protocol, outbound)
+    # Keep the subscription identity independent of the observed certificate.
+    # Xray no longer accepts allowInsecure, even for a single outbound.
+    node_id = _node_id(outbound)
+    stream = outbound.get("streamSettings", {})
+    tls = stream.get("tlsSettings", {})
+    pin_tls = tls.pop("allowInsecure", False)
+    legacy_id = ""
+    if protocol == "trojan" and stream.get("security") == "tls" and (tls or pin_tls):
+        # Through 0.3.16 implicit TLS was emitted with empty settings.
+        legacy_id = _node_id({**outbound, "streamSettings": {**stream, "tlsSettings": {}}})
+    return ParsedNode(node_id, name[:120], protocol, outbound, pin_tls, legacy_id)
 
 
 def parse_subscription(text: str) -> list[ParsedNode]:

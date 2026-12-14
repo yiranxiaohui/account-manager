@@ -85,10 +85,12 @@ function normalizeBase(raw) {
 const isSub2api = (p) => p.source === "sub2api";
 const isSubscription = (p) => p.source === "subscription";
 
-// 测试结果对应的地址指纹（不含凭据）；同步或编辑改了协议/主机/端口后旧结果作废
-function addrKey(url) {
-  const parsed = parseProxyUrl(url);
-  return parsed ? `${parsed.scheme}://${parsed.address}` : "";
+// 订阅更新可能保留本地端口，但换了实际的 TLS 配置。此时不能复用旧测试结果。
+function addrKey(entry) {
+  const parsed = parseProxyUrl(entry.url);
+  if (!parsed) return "";
+  const address = `${parsed.scheme}://${parsed.address}`;
+  return isSubscription(entry) ? `${address}#${entry.subscription_node_id}:${entry.active !== false}` : address;
 }
 
 function SourceBadge({ entry, currentBase }) {
@@ -208,7 +210,7 @@ export default function Proxies({ navigate }) {
     const out = {};
     for (const p of items) {
       const r = tests[p.id];
-      if (r && (!r.addr || r.addr === addrKey(p.url))) out[p.id] = r;
+      if (r && (r.addr === addrKey(p) || (!r.addr && !isSubscription(p)))) out[p.id] = r;
     }
     return out;
   }, [items, tests]);
@@ -258,7 +260,7 @@ export default function Proxies({ navigate }) {
   async function testOne(p, { quiet = false } = {}) {
     setTestingFlag(p.id, true);
     try {
-      const res = { ...(await api.proxyTest({ id: p.id })), addr: addrKey(p.url) };
+      const res = { ...(await api.proxyTest({ id: p.id })), addr: addrKey(p) };
       setTests((prev) => ({ ...prev, [p.id]: res }));
       if (!quiet) {
         if (res.ok) toast.success(`「${p.name}」可用：${res.ip} · ${res.latency_ms} ms`);

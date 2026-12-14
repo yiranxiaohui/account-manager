@@ -19,6 +19,7 @@ import httpx
 from account_manager import __version__
 from account_manager.console import log
 from server.config_store import CONFIG_LOCK, PROXY_SOURCE_SUBSCRIPTION, load_config, save_config
+from server.subscription_tls import resolve_pins
 from server.v2ray_subscription import ParsedNode, SubscriptionParseError, parse_subscription
 
 
@@ -139,6 +140,9 @@ class ProxySubscriptionManager:
                 for node in value.get("nodes", []) or []:
                     if not isinstance(node, dict) or not node.get("node_id") or not isinstance(node.get("outbound"), dict):
                         continue
+                    # Old cached outbounds must not prevent the whole core from starting.
+                    tls = node["outbound"].get("streamSettings", {}).get("tlsSettings", {})
+                    tls.pop("allowInsecure", None)
                     item["nodes"].append({
                         "node_id": str(node["node_id"]),
                         "name": str(node.get("name", "节点"))[:120],
@@ -258,10 +262,16 @@ class ProxySubscriptionManager:
             with self._lock:
                 item = self._find(subscription_id)
                 url = item["url"]
+                enabled = item["enabled"]
+                cached = {
+                    n["node_id"]: pin for n in item["nodes"]
+                    if (pin := n["outbound"].get("streamSettings", {}).get("tlsSettings", {}).get("pinnedPeerCertSha256"))
+                }
             if self._stop_event.is_set():
                 raise ProxySubscriptionError("订阅管理器正在停止")
             try:
                 nodes = parse_subscription(self.fetch_fn(url))
+                pins = resolve_pins(nodes, cached) if enabled else cached
             except (SubscriptionParseError, httpx.HTTPError, OSError) as exc:
                 message = str(exc) or "订阅读取失败"
                 with self._lock:
@@ -271,10 +281,16 @@ class ProxySubscriptionManager:
                     self._save()
                 raise ProxySubscriptionError(message) from exc
             with self._lock:
-                self._merge_nodes(item, nodes)
+                if self._stop_event.is_set() or self._find(subscription_id) is not item or (
+                    item["url"] != url or item["enabled"] != enabled
+                ):
+                    raise ProxySubscriptionError("订阅状态已改变，本次刷新已取消")
+                missing = self._merge_nodes(item, nodes, pins)
                 item["last_refresh_at"] = _now_iso(self.now_fn)
                 item["last_refresh_unix"] = time.time()
-                item["last_error"] = ""
+                item["last_error"] = (
+                    f"{missing} 个节点未能获取 TLS 证书，已暂时停用，可刷新重试" if missing and enabled else ""
+                )
                 item["updated_at"] = item["last_refresh_at"]
                 self._save()
                 self._apply_runtime_state()
@@ -298,28 +314,39 @@ class ProxySubscriptionManager:
         ]
         return result
 
-    def _merge_nodes(self, item: dict, nodes: list[ParsedNode]) -> None:
+    def _merge_nodes(self, item: dict, nodes: list[ParsedNode], pins: dict[str, str]) -> int:
         old = {node["node_id"]: node for node in item["nodes"]}
+        present = {node.node_id for node in nodes}
         merged = []
+        missing = 0
         for parsed in nodes:
-            previous = old.get(parsed.node_id, {})
+            previous = old.pop(parsed.node_id, None)
+            if previous is None and parsed.legacy_node_id and parsed.legacy_node_id not in present:
+                previous = old.pop(parsed.legacy_node_id, None)
+            previous = previous or {}
+            outbound = parsed.outbound
+            active = True
+            if parsed.pin_tls:
+                if pin := pins.get(parsed.node_id):
+                    outbound = copy.deepcopy(outbound)
+                    outbound["streamSettings"]["tlsSettings"]["pinnedPeerCertSha256"] = pin
+                else:
+                    active = False
+                    missing += 1
             merged.append({
                 "node_id": parsed.node_id,
                 "name": parsed.name,
                 "protocol": parsed.protocol,
-                "outbound": parsed.outbound,
+                "outbound": outbound,
                 "local_port": previous.get("local_port", 0),
-                "proxy_id": previous.get("proxy_id", ""),
-                "active": True,
+                "proxy_id": previous.get("proxy_id") or str(uuid.uuid4()),
+                "active": active,
             })
-        present = {node.node_id for node in nodes}
-        for previous in item["nodes"]:
-            if previous["node_id"] not in present:
-                stale = copy.deepcopy(previous)
-                stale["active"] = False
-                merged.append(stale)
+        for previous in old.values():
+            merged.append({**previous, "active": False})
         item["nodes"] = merged
         self._assign_ports(item)
+        return missing
 
     def _assign_ports(self, item: dict) -> None:
         used = {int(node.get("local_port", 0)) for value in self._subscriptions for node in value["nodes"]

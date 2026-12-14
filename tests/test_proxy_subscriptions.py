@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import json
 import sys
 import textwrap
 
 import respx
 
 from account_manager import __version__
+from server import subscription_tls
 from server.config_store import load_config, save_config
 from server.proxy_subscriptions import ProxySubscriptionManager
 
@@ -81,5 +83,66 @@ def test_delete_rejects_nodes_in_use(tmp_path):
             assert "账号使用" in str(exc)
         else:
             raise AssertionError("删除已绑定节点没有被拒绝")
+    finally:
+        manager.stop()
+
+
+def test_upgrade_trojan_reuses_ids_and_ports_and_keeps_pins_on_restart(tmp_path, monkeypatch):
+    cfg = tmp_path / "config.yaml"
+    uri = "trojan://demo@host.example:443"
+    xray = _fake_xray(tmp_path)
+    options = dict(now_fn=lambda: "now", xray_bin=xray, fetch_fn=lambda _: uri)
+    manager = ProxySubscriptionManager(tmp_path, cfg, **options)
+    try:
+        old, = manager.create("demo", "https://sub.example/list")["nodes"]
+    finally:
+        manager.stop()
+
+    uri += "?sni=tls.example&allowInsecure=1"
+    manager = ProxySubscriptionManager(tmp_path, cfg, **options)
+    monkeypatch.setattr(subscription_tls, "_read_pin", lambda _: "ab" * 32)
+    try:
+        item = manager.refresh(manager.list()[0]["id"])
+        node, = item["nodes"]
+        assert old["proxy_id"] == node["proxy_id"] and old["local_port"] == node["local_port"]
+        assert node["active"] and not item["last_error"]
+        assert load_config(cfg).saved_proxies[0]["id"] == old["proxy_id"]
+        assert "ab" * 32 not in json.dumps(item)
+    finally:
+        manager.stop()
+
+    manager = ProxySubscriptionManager(tmp_path, cfg, **options)
+    def unexpected_request(_):
+        raise AssertionError("A cached pin must not be silently replaced")
+    monkeypatch.setattr(subscription_tls, "_read_pin", unexpected_request)
+    try:
+        assert manager.refresh(item["id"])["nodes"] == [node]
+        outbound = manager._xray_config()["outbounds"][0]
+        assert outbound["streamSettings"]["tlsSettings"] == {
+            "serverName": "tls.example", "pinnedPeerCertSha256": "ab" * 32,
+        }
+    finally:
+        manager.stop()
+
+
+def test_missing_pin_is_isolated_and_retried(tmp_path, monkeypatch):
+    def fail(_):
+        raise ValueError("unavailable")
+    monkeypatch.setattr(subscription_tls, "_read_pin", fail)
+    text = "trojan://demo@host.example:443?allowInsecure=1\ntrojan://demo@second.example:443"
+    manager = ProxySubscriptionManager(
+        tmp_path, tmp_path / "config.yaml", now_fn=lambda: "now",
+        xray_bin=_fake_xray(tmp_path), fetch_fn=lambda _: text,
+    )
+    try:
+        item = manager.create("demo", "https://sub.example/list")
+        first, second = item["nodes"]
+        assert not first["active"] and second["active"]
+        assert "TLS" in item["last_error"]
+        assert [i["port"] for i in manager._xray_config()["inbounds"]] == [second["local_port"]]
+        monkeypatch.setattr(subscription_tls, "_read_pin", lambda _: "cd" * 32)
+        updated = manager.refresh(item["id"])
+        assert not updated["last_error"]
+        assert updated["nodes"] == [{**first, "active": True}, second]
     finally:
         manager.stop()

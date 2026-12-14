@@ -62,3 +62,40 @@ proxies:
 def test_unsupported_or_empty_subscription_is_rejected():
     with pytest.raises(SubscriptionParseError):
         parse_subscription("https://example.com/just-a-web-page")
+
+
+def test_trojan_implicit_tls_keeps_transport_and_certificate_options():
+    doc = """
+proxies:
+  - name: demo
+    type: trojan
+    server: host.example
+    port: 443
+    password: 'a/b@c'
+    sni: tls.example
+    skip-cert-verify: true
+    alpn: [http/1.1]
+    client-fingerprint: chrome
+    network: ws
+    ws-opts: {path: /demo}
+"""
+    node, = parse_subscription(doc)
+    assert node.pin_tls and node.legacy_node_id
+    assert node.outbound["settings"]["servers"][0]["password"] == "a/b@c"
+    stream = node.outbound["streamSettings"]
+    assert stream["security"] == "tls" and stream["wsSettings"]["path"] == "/demo"
+    assert stream["tlsSettings"] == {
+        "serverName": "tls.example", "alpn": ["http/1.1"], "fingerprint": "chrome",
+    }
+
+
+def test_strict_tls_and_different_server_names_remain_distinct():
+    uri = "trojan://demo@host.example:443?sni="
+    nodes = parse_subscription("\n".join([
+        uri + "one.example", uri + "two.example", uri + "one.example&allowInsecure=1",
+        uri + "one.example&allowInsecure=0",
+    ]))
+    assert [node.pin_tls for node in nodes] == [False, False, True]
+    assert len({node.node_id for node in nodes}) == 3
+    assert all("allowInsecure" not in json.dumps(node.outbound) for node in nodes)
+    assert nodes[0].outbound["streamSettings"]["tlsSettings"] == {"serverName": "one.example"}
