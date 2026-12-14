@@ -1034,8 +1034,9 @@ export default function Accounts({ attach, running, navigate }) {
     }
   }
 
-  const startTakeover = async (account) => {
-    if (takeoverBusyTip) return;
+  const startTakeover = async (account, codexDashboard = false) => {
+    if (startingTakeoverKey) return;
+    if (takeover.running && !codexDashboard) return;
     setStartingTakeoverKey(accountKey(account));
     const requestedAt = Date.now();
     let stage = "request";
@@ -1045,14 +1046,14 @@ export default function Accounts({ attach, running, navigate }) {
       description: <TakeoverProgress email={accountLabel(account)} requestedAt={requestedAt} stage={stage}
         pageUnavailable={pageUnavailable} outcome={outcome} finishedAt={outcome ? Date.now() : null} />,
     });
-    const title = "正在启动接管浏览器";
+    const title = codexDashboard ? "正在接管浏览器中打开 Codex 用量页" : "正在启动接管浏览器";
     const id = toast.loading(title, progress());
     try {
       const info = await api.takeoverStart(account, (next) => {
         if (next === "page_unavailable") pageUnavailable = true;
         else stage = next;
         toast.loading(title, { id, ...progress() });
-      });
+      }, codexDashboard);
       setTakeover({ ...info, running: true });
       refreshLists();
       toast.success("接管浏览器已就绪", {
@@ -1072,7 +1073,7 @@ export default function Accounts({ attach, running, navigate }) {
         400: e.body?.detail || "账号或登录网站无效",
         403: "接管功能已禁用",
         404: "账号不存在",
-        409: "已有接管会话，请先结束",
+        409: e.body?.detail || "已有接管会话，请先结束",
         422: e.body?.detail || "接管网络启动失败",
       }[e.status] || (e.status ? `启动接管失败（${e.status}）` : "连接中断，未能确认接管状态");
       toast.error(message, {
@@ -1533,7 +1534,7 @@ export default function Accounts({ attach, running, navigate }) {
                     <TableCell>{claude || chatgpt ? <PlanBadge acct={a} /> : <Dash />}</TableCell>
                     <TableCell>
                       {chatgpt ? (
-                        <CodexQuota account={a} onUpdate={(fields) => setAccounts((list) =>
+                        <CodexQuota account={a} onDashboard={() => startTakeover(a, true)} onUpdate={(fields) => setAccounts((list) =>
                           list.map((row) => accountKey(row) === key ? { ...row, ...fields } : row))} />
                       ) : claude ? (
                         <UsageCell acct={a} switching={usageSwitching.has(a.email)} onSwitchOrg={switchUsageOrg} />

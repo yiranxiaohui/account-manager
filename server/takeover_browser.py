@@ -40,6 +40,7 @@ from account_manager.external_auth import (
 )
 from account_manager.flow import _split_login_timeout
 from account_manager.mailbox import utc_now_iso
+from server.codex_browser import DASHBOARD, read_dashboard
 from account_manager.notify import send_async
 
 
@@ -339,6 +340,17 @@ class _BrowserHandle:
         log(f"接管浏览器已为 {email} 重新登录并取得新 sessionKey。")
         return session_key
 
+    def codex_usage(self, email):
+        return read_dashboard(self._session.context, email)
+
+    def open_codex_dashboard(self):
+        context = self._session.context
+        tab = next((page for page in context.pages if page.url == DASHBOARD), None)
+        if tab is None:
+            tab = context.new_page()
+            _open_takeover_page(tab, DASHBOARD)
+        tab.bring_to_front()
+
     def session_key(self) -> str:
         """读取接管浏览器当前的 sessionKey Cookie（手动登录后取 sk 用）。"""
         return extract_session_key(self._page) or ""
@@ -389,7 +401,7 @@ def _sync_session_key(context, session_key: str) -> None:
 def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = ":100",
                           router_url: str = "",
                           login_email: str = "", profile_dir=None, on_stage=None,
-                          notify: dict | None = None, provider: str = "claude"):
+                          notify: dict | None = None, provider: str = "claude", codex_dashboard=False):
     """在指定 X display 上打开账号的 Chrome 资料，返回带 .close() 的句柄。
 
     有 Claude 凭据时按需同步，已有持久登录状态时直接打开首页。
@@ -435,7 +447,7 @@ def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = "
         context = session.context
         page = context.pages[0] if context.pages else context.new_page()
         report("session")
-        url = PERSISTENT_BROWSER_URLS.get(provider)
+        url = DASHBOARD if provider == "chatgpt" and codex_dashboard else PERSISTENT_BROWSER_URLS.get(provider)
         if not url:
             if session_key:
                 _sync_session_key(context, session_key)

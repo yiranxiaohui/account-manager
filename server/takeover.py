@@ -176,6 +176,7 @@ class TakeoverManager:
         self.display = display
         self.web_port = web_port
         self._lock = threading.RLock()
+        self._quota_profiles: set[str] = set()
         self._active = False
         self._email = None
         self._started_at = None
@@ -296,11 +297,13 @@ class TakeoverManager:
 
     def start(self, *, email, session_key, proxy="", proxy_id="", idle_timeout_s=900,
               mode="account", login_email="",
-              on_stage=None, notify=None) -> dict:
+              on_stage=None, notify=None, codex_dashboard=False) -> dict:
         report = on_stage or (lambda stage: None)
         with self._lock:
             if self._active:
                 raise TakeoverBusy("已有接管会话，请先结束")
+            if mode == "chatgpt" and (email or login_email or "").strip().lower() in self._quota_profiles:
+                raise TakeoverBusy("该账号正在查询浏览器额度，请稍后再接管")
             if self._browser_fn is None:
                 from server.takeover_browser import open_takeover_browser
                 self._browser_fn = open_takeover_browser
@@ -359,6 +362,7 @@ class TakeoverManager:
                     display=self.display,
                     login_email=login_email,
                     **({"provider": mode} if mode in PROFILE_ONLY_PROVIDERS else {}),
+                    **({"codex_dashboard": True} if codex_dashboard and mode == "chatgpt" else {}),
                     **({"profile_dir": self._profile_dir} if self._profile_dir is not None else {}),
                     **({"on_stage": on_stage} if on_stage else {}),
                     **({"notify": notify} if notify else {}),
@@ -480,9 +484,50 @@ class TakeoverManager:
     def available_profiles(self, email: str) -> list[str]:
         return available_profiles(self.profiles_dir, email) if self.profiles_dir else []
 
+    def _owns_chatgpt_browser(self, email):
+        return (self._active and self._account_type == "chatgpt"
+                and (self._profile_email or "").casefold() == email.strip().casefold())
+
+    def show_codex_dashboard(self, email):
+        with self._lock:
+            if not self._active:
+                return None
+            if not self._owns_chatgpt_browser(email):
+                raise TakeoverBusy("另一个账号正在接管，请先结束该会话")
+            self._arm_idle_timer_locked()
+            task = self._browser_executor.submit(self._browser.open_codex_dashboard)
+            info = self.status()
+        task.result()
+        return info
+
+    def codex_usage(self, email, read_saved):
+        """复用该账号的活动接管，或在独占其资料期间打开一次 Chrome。"""
+        key = email.strip().lower()
+        with self._lock:
+            if self._owns_chatgpt_browser(email):
+                self._arm_idle_timer_locked()
+                task = self._browser_executor.submit(self._browser.codex_usage, email)
+            else:
+                if key in self._quota_profiles:
+                    raise TakeoverBusy("该账号正在查询浏览器额度")
+                path = self.profile_path(email, provider="chatgpt")
+                if path and (path / PROFILE_DISCARD_MARKER).exists():
+                    raise TakeoverError("请在该 ChatGPT 账号的接管浏览器中重新登录")
+                self._quota_profiles.add(key)
+                task = None
+        if task is not None:
+            return task.result()
+        try:
+            return read_saved(path)
+        finally:
+            with self._lock:
+                self._quota_profiles.discard(key)
+
     def check_profiles_idle(self, emails, account_type: str = "claude") -> None:
         with self._lock:
             targets = {email.strip().lower() for email in emails}
+            if account_type == "chatgpt" and targets & self._quota_profiles:
+                raise TakeoverBusy("该账号正在查询浏览器额度")
             owners = {email.strip().lower() for email in (self._email, self._profile_email) if email}
             if self._active and self._account_type == account_type and targets & owners:
                 raise TakeoverBusy("该账号正在接管，请先结束接管")

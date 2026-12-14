@@ -57,21 +57,17 @@ docker compose up -d
 - 在「账号管理」启动接管后，接管提示条会显示 **Xray 默认出口**。选择代理池中的节点并点击「测试并切换」，测试通过后更新当前账号的绑定。编辑账号和批量设置代理也会同步切换，账号按邮箱和网站类型区分。测试失败时保留原绑定。切换为直连需要明确选择「不使用代理」。
 - 在「代理池 → 接管路由」添加和排序规则。内置拦截优先，随后从上到下匹配第一条自定义规则。可以拦截、跟随账号或选择固定代理。精确域名只匹配自身，域名规则也匹配子域名。IP 和 CIDR 只匹配直接请求的 IP，域名原样交给上游。没有匹配时跟随账号。
 - 规则对所有接管浏览器共用，保存到 `config.yaml` 的 `takeover.routes`。保存规则、切换账号代理及修改池中地址对**新连接**生效。HTTP 长连接和 WebSocket 可能继续使用原出口，需重新建立连接。代理故障或订阅节点停用时不会自动直连。浏览器进程的时区在启动时确定。
-- 接管支持 SOCKS5、SOCKS5H、HTTP 和 HTTPS 上游。使用 SOCKS4 的账号需先更换节点。订阅节点继续使用各自的本地 SOCKS5 端口。配置只影响接管浏览器，注册、Android 和后台任务沿用各自的网络配置。
+- 接管支持 SOCKS5、SOCKS5H、HTTP 和 HTTPS 上游。使用 SOCKS4 的账号需先更换节点。订阅节点继续使用各自的本地 SOCKS5 端口。浏览器额度查询也使用这套路由。注册和 Android 各自使用其网络配置。
 - 非容器环境需要安装与 Dockerfile 一致的 Xray，放在 `PATH` 中或设置 `ACCOUNT_MANAGER_XRAY_BIN`。每次接管使用独立的本地 SOCKS5 入口，管理接口只监听私有目录中的 Unix socket，结束接管时一并关闭。`TAKEOVER_MAX_UPSTREAM` 继续用于计算 Chrome 的连接池大小，Xray 不使用原 Python 中继的并发队列。
 
 ### ChatGPT 订阅与 Codex 额度
 
-在「账号管理」的 ChatGPT 行点击「连接 Codex → 开始授权」，用该行邮箱在 OpenAI 官方页面完成设备代码登录。
-如果设备代码登录不可用，请检查 ChatGPT 安全设置和工作空间策略。只确认本人发起的请求，勿向他人提供代码。
-这会在面板服务器上建立独立的 Codex 登录，仅在信任的服务器上使用。面板通过
-[官方 Codex App Server](https://learn.chatgpt.com/docs/app-server) 查询套餐和用量，不读取浏览器 Cookie，也不发起模型请求。
+在「账号管理」的 ChatGPT 行点击「查询额度」。面板使用该账号已登录的 Chrome 打开[官方 Codex 用量页](https://chatgpt.com/codex/settings/usage)，核对邮箱后显示套餐、5 小时和每周的剩余百分比。首次登录或登录过期时，点击该行的显示器图标，在接管画面完成 ChatGPT 登录后再查询。
 
-- 连接成功后显示订阅、Codex 5 小时和每周的**剩余百分比**。点击额度查看重置倒计时、当地重置时间与查询时间。额度只在授权成功或点击刷新时查询。没有返回的窗口显示「未提供」，过了重置时间显示「待刷新」，查询失败保留上次结果。ChatGPT 网页聊天次数和 API 余额另计。
-- 每次查询使用该账号当前绑定的代理。已绑定的代理不可用时查询失败。设备授权页由打开链接的浏览器访问，请核对登录邮箱。服务端会校验邮箱，邮箱不一致或无法确认时拒绝保存。
-- 登录由官方 CLI 管理，目录为 `data/codex/chatgpt/<邮箱 SHA-256>/`（0700）。此目录和备份包含敏感登录资料，请妥善保管。点击额度再选「断开连接」可删除本地 Codex 登录和额度缓存。修改邮箱、删除账号也会清理，浏览器登录与 Codex 授权彼此独立。
-- 镜像内置 Codex CLI 0.177.4。源码启动时安装相同版本并加入 `PATH`，或设置 `ACCOUNT_MANAGER_CODEX_BIN` 指向可执行文件。使用代理时还需要 Xray。
-- 面板登录后可用 `POST /api/accounts/{email}/codex/usage?account_type=chatgpt` 刷新，首次连接需显式加 `&login=true` 获取仅供本人使用的授权提示和结果流。断开使用 `DELETE /api/accounts/{email}/codex?account_type=chatgpt`。
+- 接管中使用同一浏览器里的临时标签页。浏览器关闭时，通过账号原有的 Chrome 资料、代理和浏览器路由加载用量页。面板仅读取页面加载的用量数据。点击额度查看重置时间，点击刷新更新结果。选项中的「在接管浏览器查看官方用量页」可直接打开该账号的官方页面。
+- 官方未返回的窗口显示「未提供」，已过重置时间显示「待刷新」。查询失败保留上次结果。
+- 也可在额度详情或「Codex 查询选项」里使用官方 CLI。首次通过设备代码连接，登录保存在 `data/codex/chatgpt/<邮箱 SHA-256>/`（0700）。请妥善保管该目录及备份。镜像内置 Codex CLI 0.177.4，源码运行可设置 `ACCOUNT_MANAGER_CODEX_BIN` 指向该版本。
+- 面板内部接口均需登录。使用浏览器查询为 `POST /api/accounts/{email}/codex/browser-usage?account_type=chatgpt`。CLI 查询使用 `POST /api/accounts/{email}/codex/usage?account_type=chatgpt`，首次连接加 `&login=true`，断开连接使用 `DELETE /api/accounts/{email}/codex?account_type=chatgpt`。
 
 ### 账号管理（增删改查）
 

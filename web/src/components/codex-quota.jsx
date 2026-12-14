@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { ExternalLink, Gauge, RefreshCw } from "lucide-react";
+import { ExternalLink, Gauge, RefreshCw, Settings2 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/api";
 import { fmtDateTime } from "@/lib/time";
 import { planLabel } from "@/lib/plan";
-import { codexWindows } from "@/lib/usage";
+import { codexWindows, parseUsage } from "@/lib/usage";
 import { TONE_TEXT } from "@/lib/tones";
 import { cn } from "@/lib/utils";
 import { TipButton } from "@/components/tip-button";
@@ -61,18 +61,21 @@ function Windows({ account, compact = false }) {
   );
 }
 
-export function CodexQuota({ account, onUpdate }) {
+export function CodexQuota({ account, onDashboard, onUpdate }) {
   const connected = account.codex_connected;
+  const cached = Boolean(account.usage_checked_at);
+  const refreshMethod = connected && parseUsage(account.usage)?.via !== "browser" ? "cli" : "browser";
   const [open, setOpen] = useState(false);
   const [confirm, setConfirm] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [action, setAction] = useState("");
+  const busy = Boolean(action);
   const [prompt, setPrompt] = useState(null);
   const [error, setError] = useState("");
   const request = useRef(null);
   useEffect(() => () => request.current?.abort(), []);
 
   function close() {
-    if (busy && connected) return;
+    if (busy && action !== "login") return;
     request.current?.abort();
     setPrompt(null);
     setConfirm(false);
@@ -80,68 +83,72 @@ export function CodexQuota({ account, onUpdate }) {
     setOpen(false);
   }
 
-  async function run(disconnect = false) {
+  async function run(next) {
     if (request.current) return;
     const controller = new AbortController();
     request.current = controller;
-    setBusy(true);
+    setAction(next);
     setError("");
     try {
-      const fields = disconnect
-        ? await api.disconnectCodex(account)
-        : await api.codexUsage(account, !connected, setPrompt, controller.signal);
+      let fields;
+      if (next === "browser") fields = await api.codexBrowserUsage(account, controller.signal);
+      else if (next === "disconnect") fields = await api.disconnectCodex(account);
+      else fields = await api.codexUsage(account, next === "login", setPrompt, controller.signal);
       onUpdate(fields);
-      if (disconnect) {
+      if (next === "disconnect") {
         setOpen(false);
         setConfirm(false);
       }
-      toast.success(disconnect ? "已清除本地 Codex 登录和额度" : "Codex 额度已更新");
+      toast.success(next === "disconnect" ? "已清除本地 Codex 登录和额度" : "Codex 额度已更新");
     } catch (err) {
       if (controller.signal.aborted) return;
       const message = err.body?.detail || "查询失败，请稍后重试";
-      if (open) setError(message);
-      else toast.error(message);
+      setError(message);
+      setOpen(true);
     } finally {
       request.current = null;
       setPrompt(null);
-      setBusy(false);
+      setAction("");
     }
   }
 
   return (
     <>
-      {connected ? (
+      {cached ? (
         <div className="flex items-center gap-1">
           <button type="button" aria-label={"查看 Codex 额度 · " + account.email}
             className="rounded-sm outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
             onClick={() => setOpen(true)}>
             <Windows account={account} compact />
           </button>
-          <TipButton variant="ghost" size="icon-sm" tip="刷新 Codex 额度" disabled={busy}
-            onClick={() => run()}>
+          <TipButton variant="ghost" size="icon-sm" tip={refreshMethod === "browser" ? "用浏览器刷新 Codex 额度" : "用 CLI 刷新 Codex 额度"}
+            disabled={busy} onClick={() => run(refreshMethod)}>
             {busy ? <Spinner /> : <RefreshCw />}
           </TipButton>
         </div>
       ) : (
-        <Button variant="ghost" size="sm" className="-ml-2 text-info" onClick={() => setOpen(true)}>
-          <Gauge /> 连接 Codex
-        </Button>
+        <div className="flex items-center gap-1">
+          <Button variant="ghost" size="sm" className="-ml-2 text-info" disabled={busy}
+            onClick={() => run("browser")}>
+            {busy ? <Spinner /> : <Gauge />} 查询额度
+          </Button>
+          <TipButton variant="ghost" size="icon-sm" tip="Codex 查询选项" disabled={busy}
+            onClick={() => setOpen(true)}><Settings2 /></TipButton>
+        </div>
       )}
       <AlertDialog open={open} onOpenChange={(value) => { if (!value) close(); }}>
         <AlertDialogContent className="sm:max-w-md">
           <AlertDialogHeader>
             <AlertDialogTitle className="flex items-center gap-2">
               <Gauge className="size-4 text-primary" />
-              {confirm ? "断开 Codex 连接" : connected ? "Codex 额度" : "连接 Codex"}
+              {confirm ? "断开 Codex CLI 连接" : "Codex 额度"}
             </AlertDialogTitle>
             <AlertDialogDescription className="break-all">
               {[account.email, planLabel(account.plan)].filter(Boolean).join(" · ")}
             </AlertDialogDescription>
           </AlertDialogHeader>
           {confirm ? (
-            <p className="text-sm">将清除服务器上该账号的 Codex 登录和额度记录。下次查询需要重新授权。浏览器资料会保留。</p>
-          ) : connected ? (
-            <Windows account={account} />
+            <p className="text-sm">将清除服务器上该账号的 Codex CLI 登录和额度记录。之后可以使用浏览器重新查询。</p>
           ) : prompt ? (
             <div className="grid gap-3 text-sm">
               <p>用上方邮箱登录 OpenAI，在官方页面输入下方设备代码。只确认自己发起的授权，请勿分享代码。</p>
@@ -158,19 +165,34 @@ export function CodexQuota({ account, onUpdate }) {
               </p>
             </div>
           ) : (
-            <p className="text-sm leading-relaxed">
-              需要通过 OpenAI 的设备代码登录 Codex。官方客户端会在此服务器上单独保存登录，面板只查询套餐和额度。请仅在信任的服务器上连接自己的账号。
-            </p>
+            <>
+              {cached ? <Windows account={account} /> : (
+                <p className="text-sm">使用该账号在面板保存的 ChatGPT 浏览器登录查询额度。登录过期时，请先在接管画面登录。</p>
+              )}
+              <Button variant="outline" disabled={busy} onClick={() => { close(); onDashboard(); }}>
+                <ExternalLink /> 在接管浏览器查看官方用量页
+              </Button>
+              <details className="text-xs text-muted-foreground">
+                <summary className="cursor-pointer">Codex CLI 查询选项</summary>
+                <p className="my-2">设备授权会在服务器上单独保存该账号的 Codex CLI 登录。</p>
+                <div className="flex gap-2">
+                  <Button variant="outline" size="sm" disabled={busy}
+                    onClick={() => run(connected ? "cli" : "login")}>
+                    {connected ? "用 CLI 刷新" : "连接 Codex CLI"}
+                  </Button>
+                  {connected && <Button variant="ghost" size="sm" disabled={busy}
+                    onClick={() => { setError(""); setConfirm(true); }}>断开连接</Button>}
+                </div>
+              </details>
+            </>
           )}
           {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
           <AlertDialogFooter>
-            {connected && !confirm && <Button variant="ghost" className="sm:mr-auto" disabled={busy}
-              onClick={() => { setError(""); setConfirm(true); }}>断开连接</Button>}
-            <AlertDialogCancel disabled={busy && connected}>{busy || confirm ? "取消" : "关闭"}</AlertDialogCancel>
+            <AlertDialogCancel disabled={busy && action !== "login"}>{busy || confirm ? "取消" : "关闭"}</AlertDialogCancel>
             {!prompt && (
-              <Button variant={confirm ? "destructive" : "default"} disabled={busy} onClick={() => run(confirm)}>
+              <Button variant={confirm ? "destructive" : "default"} disabled={busy} onClick={() => run(confirm ? "disconnect" : "browser")}>
                 {busy && <Spinner />}
-                {confirm ? "确认断开" : connected ? "刷新额度" : "开始授权"}
+                {confirm ? "确认断开" : "用浏览器查询"}
               </Button>
             )}
           </AlertDialogFooter>

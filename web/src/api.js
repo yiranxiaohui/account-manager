@@ -60,11 +60,11 @@ async function uploadOAuth(path, upload, params = {}, settings) {
   }).then(j);
 }
 
-async function takeoverStart(account, onStage) {
+async function takeoverStart(account, onStage, codexDashboard = false) {
   const response = await fetch("/api/takeover/start", {
     method: "POST",
     headers: { "content-type": "application/json", accept: "application/x-ndjson" },
-    body: JSON.stringify(accountRef(account)),
+    body: JSON.stringify({ ...accountRef(account), ...(codexDashboard && { codex_dashboard: true }) }),
   });
   return readProgress(response, onStage);
 }
@@ -130,6 +130,9 @@ export const api = {
   codexUsage: (account, login, onStage, signal) =>
     fetch(accountUrl(account, "/codex/usage", { login }), { method: "POST", signal })
       .then((response) => readProgress(response, onStage)),
+
+  codexBrowserUsage: (account, signal) =>
+    fetch(accountUrl(account, "/codex/browser-usage"), { method: "POST", signal }).then(j),
 
   disconnectCodex: (account) =>
     fetch(accountUrl(account, "/codex"), { method: "DELETE" }).then(j),

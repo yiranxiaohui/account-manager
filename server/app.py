@@ -28,6 +28,7 @@ from server import (
     sk_import, sub2api,
     sub2api_proxies,
 )
+from server.codex_browser import read_saved_dashboard
 from server.codex_quota import CodexError, login_events
 from server.config_store import CONFIG_LOCK, save_config, to_dict
 from server.deps import AppState, default_now
@@ -64,7 +65,7 @@ async def _takeover_start_events(start):
             info = start(on_stage=lambda stage: send({"stage": stage}))
         except HTTPException as exc:
             event = {"error": exc.status_code}
-            if exc.status_code == 422:
+            if exc.status_code in (409, 422):
                 event["detail"] = exc.detail
             send(event)
         else:
@@ -812,6 +813,18 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
                                      headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
         return await query(None)
 
+    @app.post("/api/accounts/{email}/codex/browser-usage")
+    def codex_browser_usage(email: str, account_type: str, _=Depends(require_auth)):
+        with state.codex.reserve([(email, "chatgpt")]):
+            row = _codex_account(email, account_type)
+            try:
+                plan, usage = state.takeover.codex_usage(
+                    row["email"], lambda path: read_saved_dashboard(path, row, state.config),
+                )
+            except (TakeoverBusy, TakeoverError, RoutingError) as exc:
+                raise CodexError(str(exc)) from None
+            return db.set_codex_quota(state.conn, row["email"], plan, json.dumps(usage), state.now_fn())
+
     @app.delete("/api/accounts/{email}/codex")
     async def disconnect_codex(email: str, account_type: str, _=Depends(require_auth)):
         with state.codex.reserve([(email, "chatgpt")]):
@@ -953,6 +966,9 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
         provider = _request_type(body, body.get("provider"))
         if "provider" in body and _account_type(body["provider"]) != provider:
             raise HTTPException(status_code=400, detail="账号类型不一致")
+        dashboard = body.get("codex_dashboard", False)
+        if not isinstance(dashboard, bool) or (dashboard and (provider != "chatgpt" or manual)):
+            raise HTTPException(status_code=400, detail="只有已有 ChatGPT 账号可以打开 Codex 用量页")
         row = db.get_account(state.conn, raw_email, provider) if raw_email else None
         if not manual and row is None:
             raise HTTPException(status_code=404, detail="账号不存在")
@@ -968,13 +984,16 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
 
         def start(**kwargs):
             try:
-                info = state.takeover.start(
-                    email=email, mode=mode, login_email=email if not session_key else "",
-                    session_key=session_key, proxy=proxy,
-                    proxy_id=proxy_id or (row or {}).get("proxy_id") or "",
-                    idle_timeout_s=cfg.takeover_idle_timeout_min * 60,
-                    notify=_external_auth_notify(cfg, email), **kwargs,
-                )
+                info = state.takeover.show_codex_dashboard(email) if dashboard else None
+                if info is None:
+                    info = state.takeover.start(
+                        email=email, mode=mode, login_email=email if not session_key else "",
+                        session_key=session_key, proxy=proxy,
+                        proxy_id=proxy_id or (row or {}).get("proxy_id") or "",
+                        idle_timeout_s=cfg.takeover_idle_timeout_min * 60,
+                        notify=_external_auth_notify(cfg, email),
+                        **({"codex_dashboard": True} if dashboard else {}), **kwargs,
+                    )
                 if email and manual:
                     try:
                         db.save_browser_account(state.conn, email, provider, created_at=state.now_fn(),
@@ -986,8 +1005,8 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
                     **info, "mode": mode, "login_email": email,
                     "provider": provider, "account_type": provider,
                 }
-            except TakeoverBusy:
-                raise HTTPException(status_code=409, detail="已有接管会话，请先结束")
+            except TakeoverBusy as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
             except HTTPException:
                 raise
             except Exception as exc:  # noqa: BLE001
