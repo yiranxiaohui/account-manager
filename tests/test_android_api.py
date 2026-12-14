@@ -110,6 +110,25 @@ def test_start_uses_account_proxy_and_idle_timeout(tmp_path, monkeypatch):
     assert c.post("/api/android/heartbeat").status_code == 409
 
 
+def test_device_environment_is_scoped_to_account_type(tmp_path, monkeypatch):
+    app, client = _app(tmp_path, monkeypatch)
+    _login(client)
+    email = "a@x.com"
+    _seed(app, email)
+    db.create_account(app.state.cr.conn, email, {"proxy": "socks5://g:1080"},
+                      created_at="t", account_type="google")
+    res = client.post("/api/android/start", json={"email": email, "account_type": "google"})
+    assert res.json()["email"] == email and res.json()["account_type"] == "google"
+    fake = app.state.cr.android
+    assert fake.starts[0][:2] == ("google:a@x.com", "socks5://g:1080")
+    assert client.delete(f"/api/accounts/{email}?account_type=google").status_code == 409
+    assert client.delete(f"/api/accounts/{email}?account_type=claude").is_success
+    assert fake.deleted == [email]
+    assert client.post("/api/android/stop").is_success
+    assert client.delete(f"/api/accounts/{email}?account_type=google").is_success
+    assert fake.deleted == [email, "google:a@x.com"]
+
+
 def test_start_validation(tmp_path, monkeypatch):
     app, c = _app(tmp_path, monkeypatch)
     _login(c)

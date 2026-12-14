@@ -1,3 +1,4 @@
+import { accountLabel } from "@/lib/account";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, m } from "motion/react";
 import { toast } from "sonner";
@@ -41,7 +42,7 @@ export function useAndroid() {
       if (before.running && !next.running && next.last_error) {
         toast.error(`Android 模拟器：${next.last_error}`);
       } else if (before.running && before.phase !== "running" && next.phase === "running") {
-        toast.success(`Android 模拟器已就绪：${next.email}`);
+        toast.success(`Android 模拟器已就绪：${accountLabel(next)}`);
       }
       if (before.install?.state === "installing" && next.install?.state === "ready") {
         toast.success("Android 运行环境已安装，可以启动模拟器了");
@@ -66,13 +67,13 @@ export function useAndroid() {
     return () => clearInterval(timer);
   }, [busy, refresh]);
 
-  const start = useCallback(async (email) => {
+  const start = useCallback(async (account) => {
     // 弹窗必须在点击回调里同步打开，否则会被浏览器拦截；启动失败再关掉。
     const viewer = window.open("about:blank", "_blank");
     try {
-      await api.androidStart(email);
+      await api.androidStart(account);
       if (viewer) viewer.location.href = ANDROID_VIEWER;
-      toast.success(`正在启动 Android 模拟器：${email}`, {
+      toast.success(`正在启动 Android 模拟器：${accountLabel(account)}`, {
         description: "冷启动约需 30～90 秒，画面页会显示启动进度。",
       });
     } catch (e) {
@@ -139,7 +140,7 @@ export function AndroidCallout({ android }) {
                     )}
                     <span className="relative inline-flex size-2 rounded-full bg-success" />
                   </span>
-                  Android 模拟器：{status.email}
+                  Android 模拟器 · {accountLabel(status)}
                   <span className="font-normal text-muted-foreground">
                     · {PHASE_LABEL[status.phase] || status.phase}
                   </span>

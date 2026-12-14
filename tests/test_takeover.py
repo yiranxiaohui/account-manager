@@ -82,7 +82,7 @@ def test_start_status_stop_sequence():
     info = m.start(email="a@x.com", session_key="sk", proxy="", idle_timeout_s=999)
     assert info["email"] == "a@x.com"
     assert m.status() == {"running": True, "email": "a@x.com",
-                          "started_at": "2026-07-30T00:00:00Z", "mode": "account",
+                          "started_at": "2026-07-30T00:00:00Z", "mode": "account", "account_type": "claude",
                           "external_auth": None}
     xvfb, selkies = launcher.spawned
     # 先起虚拟屏，再让 Selkies 挂上去推流。

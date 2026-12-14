@@ -9,6 +9,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { OptionSelect } from "@/components/option-select";
+import { accountTypes } from "@/lib/account";
 import {
   AlertDialog,
   AlertDialogCancel,
@@ -60,7 +61,11 @@ function loadSaved() {
   }
 }
 
-export function ExportDialog({ open, onOpenChange }) {
+export function ExportDialog({ open, onOpenChange, typeFilter = "all" }) {
+  const [accountType, setAccountType] = useState(typeFilter);
+  useEffect(() => {
+    if (open) setAccountType(typeFilter);
+  }, [open, typeFilter]);
   const [meta, setMeta] = useState(null);
   const [fields, setFields] = useState([]);
   const [format, setFormat] = useState("text");
@@ -77,7 +82,7 @@ export function ExportDialog({ open, onOpenChange }) {
         const saved = loadSaved();
         const known = new Set(d.fields.map((f) => f.key));
         const savedFields = (saved?.fields || []).filter((k) => known.has(k));
-        setFields(savedFields.length ? savedFields : d.default_fields);
+        setFields(savedFields.length ? savedFields : ["account_type", ...d.default_fields]);
         if (saved?.format && EXT[saved.format]) setFormat(saved.format);
         if (saved?.sep) setSep(saved.sep);
         if (saved?.scope && SCOPES.some((o) => o.value === saved.scope)) setScope(saved.scope);
@@ -103,6 +108,8 @@ export function ExportDialog({ open, onOpenChange }) {
     setBusy(true);
     try {
       const params = { format, ...SCOPES.find((o) => o.value === scope).params };
+      if (sub2api) params.account_type = "claude";
+      else if (accountType !== "all") params.account_type = accountType;
       if (!sub2api) params.fields = fields.join(",");
       if (format === "line") params.sep = sep;
       const text = await api.exportAccountsText(params);
@@ -157,7 +164,7 @@ export function ExportDialog({ open, onOpenChange }) {
               <div className="flex items-center justify-between">
                 <Label>导出字段</Label>
                 <span className="flex gap-1">
-                  <Button type="button" variant="ghost" size="xs" onClick={() => setFields(meta.default_fields)}>
+                  <Button type="button" variant="ghost" size="xs" onClick={() => setFields(["account_type", ...meta.default_fields])}>
                     默认
                   </Button>
                   <Button type="button" variant="ghost" size="xs"
@@ -190,6 +197,11 @@ export function ExportDialog({ open, onOpenChange }) {
               <div className="space-y-1.5">
                 <Label htmlFor="export-scope">范围</Label>
                 <OptionSelect id="export-scope" value={scope} options={SCOPES} onValueChange={setScope} />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="export-type">账号类型</Label>
+                <OptionSelect id="export-type" value={sub2api ? "claude" : accountType} disabled={sub2api}
+                  options={[{ value: "all", label: "全部类型" }, ...accountTypes]} onValueChange={setAccountType} />
               </div>
             </div>
             {format === "line" && (

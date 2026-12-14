@@ -58,12 +58,12 @@ def unix_from_iso(text: str) -> int:
 
 
 def list_orgs(conn, email: str, *, now: str, preferred: str | None = None,
-              lister=None) -> dict:
+              lister=None, account_type: str = "claude") -> dict:
     """列出账号可授权的组织（工作空间），见 oauth.list_organizations。
 
     preferred 不填时以账号上次授权的组织为偏好。返回值额外带 current（上次授权的组织）。
     """
-    row = db.get_account(conn, email)
+    row = db.get_account(conn, email, account_type)
     if row is None:
         raise AccountNotFound(email)
     lister = lister or oauth.list_organizations
@@ -73,15 +73,15 @@ def list_orgs(conn, email: str, *, now: str, preferred: str | None = None,
                         preferred=preferred or current or None)
     except oauth.OAuthError as exc:
         if exc.kind == "dead":
-            db.update_account_check(conn, email, "dead", now)
+            db.update_account_check(conn, email, "dead", now, account_type)
         raise
-    account_plan.record(conn, email, result.get("organizations"), now)
+    account_plan.record(conn, email, result.get("organizations"), now, account_type)
     return {**result, "current": current}
 
 
 def acquire(conn, email: str, *, now: str, authorize=None,
             expect_email: str | None = None, org_uuid: str | None = None,
-            preferred_org: str | None = None) -> dict:
+            preferred_org: str | None = None, account_type: str = "claude") -> dict:
     """为账号获取 OAuth 令牌并写库；返回更新后的账号行。
 
     账号不存在抛 AccountNotFound；授权失败抛 oauth.OAuthError，
@@ -91,7 +91,7 @@ def acquire(conn, email: str, *, now: str, authorize=None,
     org_uuid 指定授权的组织（工作空间，必须存在）；不指定时优先 preferred_org，
     再退回账号上次授权的组织，都不在列表里则按默认规则（team 优先）。
     """
-    row = db.get_account(conn, email)
+    row = db.get_account(conn, email, account_type)
     if row is None:
         raise AccountNotFound(email)
     authorize = authorize or oauth.authorize_with_session_key
@@ -105,7 +105,7 @@ def acquire(conn, email: str, *, now: str, authorize=None,
         tokens = authorize(row.get("session_key") or "", row.get("proxy") or None, **kwargs)
     except oauth.OAuthError as exc:
         if exc.kind == "dead":
-            db.update_account_check(conn, email, "dead", now)
+            db.update_account_check(conn, email, "dead", now, account_type)
         raise
     got = (tokens.email_address or "").strip().lower()
     want = (expect_email or "").strip().lower()
@@ -120,13 +120,13 @@ def acquire(conn, email: str, *, now: str, authorize=None,
         "org_name": tokens.org_name,
         "account_uuid": tokens.account_uuid,
         "oauth_at": now,
-    })
+    }, account_type)
     # 授权时顺带取到了组织列表就更新套餐，否则按新授权的组织重算主套餐；
     # 没手动切换过额度组织时，显示的额度跟着授权的组织走
-    if not account_plan.record(conn, email, getattr(tokens, "organizations", ()), now):
-        account_plan.refresh_primary(conn, email)
-    account_usage.refresh_shown(conn, email)
-    return db.get_account(conn, email)
+    if not account_plan.record(conn, email, getattr(tokens, "organizations", ()), now, account_type):
+        account_plan.refresh_primary(conn, email, account_type)
+    account_usage.refresh_shown(conn, email, account_type)
+    return db.get_account(conn, email, account_type)
 
 
 def summary(row: dict) -> dict:

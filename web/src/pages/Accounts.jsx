@@ -79,7 +79,8 @@ import { TakeoverProgress } from "@/components/takeover-progress";
 import { ExternalAuthNotice } from "@/components/external-auth-notice";
 import { ExportDialog } from "@/components/export-dialog";
 import { ImportDialog } from "@/components/import-dialog";
-import { browserSites, ManualLoginDialog } from "@/components/manual-login-dialog";
+import { accountKey, accountLabel, accountRef, accountTypes, browserSites, isClaude } from "@/lib/account";
+import { ManualLoginDialog } from "@/components/manual-login-dialog";
 import { useOrgPicker } from "@/components/org-select-dialog";
 import {
   ANDROID_VIEWER,
@@ -174,6 +175,7 @@ const FILTERS = [
 const PLAN_SEPARATE_BEFORE = new Set(["group:max", "pro", "group:team", "free"]);
 
 function matchFilter(a, filter) {
+  if (!isClaude(a) && !["all", "claimed", "unclaimed"].includes(filter)) return false;
   switch (filter) {
     case "alive":
     case "dead":
@@ -199,7 +201,7 @@ function matchFilter(a, filter) {
 function matchQuery(a, q, proxyById) {
   if (!q) return true;
   return [a.email, a.display_name, proxyById[a.proxy_id]?.name, parseProxyUrl(a.proxy)?.address,
-    a.session_key, planLabel(a.plan), ...(a.browser_providers || [])]
+    a.session_key, planLabel(a.plan), browserSites[a.account_type]]
     .some((v) => String(v || "").toLowerCase().includes(q));
 }
 
@@ -211,6 +213,7 @@ function timeValue(iso) {
 }
 
 const SORTS = {
+  account_type: { dir: "asc", value: (a) => browserSites[a.account_type] },
   email: { dir: "asc", value: (a) => String(a.email || "").toLowerCase() },
   plan: { dir: "desc", value: (a) => planRank(a.plan) || null },
   // 额度首次点击按升序：剩余额度多的在前
@@ -582,8 +585,8 @@ export default function Accounts({ attach, running, navigate }) {
   const orgPicker = useOrgPicker();
   const [takeover, setTakeover] = useState({ running: false, email: null });
   const [submittingPasscode, setSubmittingPasscode] = useState(false);
-  const [startingTakeoverEmail, setStartingTakeoverEmail] = useState("");
-  const takeoverBusyTip = startingTakeoverEmail
+  const [startingTakeoverKey, setStartingTakeoverKey] = useState("");
+  const takeoverBusyTip = startingTakeoverKey
     ? "接管浏览器正在启动"
     : takeover.running && "已有接管会话，请先结束";
   const android = useAndroid();
@@ -594,24 +597,25 @@ export default function Accounts({ attach, running, navigate }) {
   const [importOpen, setImportOpen] = useState(false);
   const [manualOpen, setManualOpen] = useState(false);
   const claudeActive = takeover.mode === "account" || takeover.mode === "manual";
-  const currentSite = browserSites[takeover.mode] || browserSites.claude;
+  const currentSite = browserSites[takeover.account_type || takeover.mode] || browserSites.claude;
   const [capturing, setCapturing] = useState(false);
   const busyRef = useRef(false);
-  const [copiedEmail, setCopiedEmail] = useState("");
-  const [editingEmail, setEditingEmail] = useState("");
+  const [copiedKey, setCopiedKey] = useState("");
+  const [editingKey, setEditingKey] = useState("");
   const [editForm, setEditForm] = useState({});
-  // 待删除的邮箱列表；单个删除也走数组，空数组表示没有待确认的删除
+  // 待删除的账号列表；单个删除也走数组，空数组表示没有待确认的删除
   const [deleteTargets, setDeleteTargets] = useState([]);
   const [createOpen, setCreateOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("all");
+  const [typeFilter, setTypeFilter] = useState("all");
   const [planFilter, setPlanFilter] = useState("all");
   // 表格排序：key 为空时保持接口顺序（最新添加在前）
   const [sort, setSort] = useState({ key: "", dir: "desc" });
   const [selected, setSelected] = useState(() => new Set());
   const [saving, setSaving] = useState(false);
   const [proxies, setProxies] = useState([]);
-  const [batchProxy, setBatchProxy] = useState(null); // {emails, proxyId, busy}
+  const [batchProxy, setBatchProxy] = useState(null); // {targets, proxyId, busy}
   const proxyById = useMemo(
     () => Object.fromEntries(proxies.map((p) => [p.id, p])),
     [proxies],
@@ -620,12 +624,17 @@ export default function Accounts({ attach, running, navigate }) {
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
     const list = accounts.filter((a) =>
+      (typeFilter === "all" || typeFilter === a.account_type) &&
       matchFilter(a, filter) && matchPlanFilter(a.plan, planFilter) && matchQuery(a, q, proxyById));
     return sortAccounts(list, sort);
-  }, [accounts, query, filter, planFilter, sort, proxyById]);
-  const selectedVisible = visible.filter((a) => selected.has(a.email));
+  }, [accounts, query, filter, typeFilter, planFilter, sort, proxyById]);
+  const typeOptions = [{ value: "all", label: "全部类型", hint: String(accounts.length) },
+    ...accountTypes.map((type) => ({
+      ...type, hint: String(accounts.filter((a) => a.account_type === type.value).length),
+    }))];
+  const selectedVisible = visible.filter((a) => selected.has(accountKey(a)));
   const allVisibleSelected = visible.length > 0 && selectedVisible.length === visible.length;
-  const filtered = filter !== "all" || planFilter !== "all" || !!query.trim();
+  const filtered = typeFilter !== "all" || filter !== "all" || planFilter !== "all" || !!query.trim();
 
   // 下拉框选项带上各自的账号数
   // 下拉框选项：数量显示在弹层右侧
@@ -646,6 +655,7 @@ export default function Accounts({ attach, running, navigate }) {
   const clearFilters = () => {
     setQuery("");
     setFilter("all");
+    setTypeFilter("all");
     setPlanFilter("all");
   };
 
@@ -659,7 +669,7 @@ export default function Accounts({ attach, running, navigate }) {
     });
 
   // 编辑抽屉关闭动画期间账号已不在编辑态，沿用最后一次的账号数据继续渲染
-  const editingAcct = editingEmail ? accounts.find((a) => a.email === editingEmail) : null;
+  const editingAcct = editingKey ? accounts.find((a) => accountKey(a) === editingKey) : null;
   const lastEditAcct = useRef(null);
   if (editingAcct) lastEditAcct.current = editingAcct;
   const sheetAcct = editingAcct || lastEditAcct.current;
@@ -674,25 +684,25 @@ export default function Accounts({ attach, running, navigate }) {
   // 列表刷新后剔除已经不存在的选中项
   useEffect(() => {
     setSelected((prev) => {
-      const alive = new Set(accounts.map((a) => a.email));
+      const alive = new Set(accounts.map(accountKey));
       const next = new Set([...prev].filter((e) => alive.has(e)));
       return next.size === prev.size ? prev : next;
     });
   }, [accounts]);
 
-  const toggleSelect = (email) =>
+  const toggleSelect = (key) =>
     setSelected((prev) => {
       const next = new Set(prev);
-      if (next.has(email)) next.delete(email);
-      else next.add(email);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
       return next;
     });
 
   const toggleSelectAll = () =>
     setSelected((prev) => {
       const next = new Set(prev);
-      if (allVisibleSelected) visible.forEach((a) => next.delete(a.email));
-      else visible.forEach((a) => next.add(a.email));
+      if (allVisibleSelected) visible.forEach((a) => next.delete(accountKey(a)));
+      else visible.forEach((a) => next.add(accountKey(a)));
       return next;
     });
 
@@ -822,7 +832,7 @@ export default function Accounts({ attach, running, navigate }) {
     const { status, detail, usage_error: _usageError, ...rest } = res;
     setAccounts((list) =>
       list.map((a) =>
-        a.email === acctEmail
+        isClaude(a) && a.email === acctEmail
           ? { ...a, ...rest, check_status: status, check_detail: detail }
           : a,
       ),
@@ -844,7 +854,7 @@ export default function Accounts({ attach, running, navigate }) {
     setSwitchingFlag(acctEmail, true);
     setAccounts((list) =>
       list.map((a) => {
-        if (a.email !== acctEmail) return a;
+        if (!isClaude(a) || a.email !== acctEmail) return a;
         const cached = usageOrgChoices(a).find((c) => c.uuid === orgUuid)?.usage;
         return {
           ...a,
@@ -854,11 +864,11 @@ export default function Accounts({ attach, running, navigate }) {
         };
       }),
     );
-    const name = usageOrgChoices(accounts.find((a) => a.email === acctEmail) || {})
+    const name = usageOrgChoices(accounts.find((a) => isClaude(a) && a.email === acctEmail) || {})
       .find((c) => c.uuid === orgUuid)?.name || "所选工作空间";
     try {
       const { usage_error: usageError, ...rest } = await api.switchUsageOrg(acctEmail, orgUuid);
-      setAccounts((list) => list.map((a) => (a.email === acctEmail ? { ...a, ...rest } : a)));
+      setAccounts((list) => list.map((a) => (isClaude(a) && a.email === acctEmail ? { ...a, ...rest } : a)));
       if (usageError) {
         if (!quiet) {
           toast.warning(`「${acctEmail}」查询「${name}」的额度失败：${usageError}${
@@ -953,7 +963,7 @@ export default function Accounts({ attach, running, navigate }) {
         if (orgUuid === undefined) return false; // 取消选择
       }
       const row = await api.accountOAuth(acctEmail, orgUuid);
-      setAccounts((list) => list.map((a) => (a.email === acctEmail ? { ...a, ...row } : a)));
+      setAccounts((list) => list.map((a) => (isClaude(a) && a.email === acctEmail ? { ...a, ...row } : a)));
       if (!quiet) {
         toast.success(
           `「${acctEmail}」已获取 OAuth 令牌${row.org_name ? `（${row.org_name}）` : ""}`,
@@ -995,7 +1005,7 @@ export default function Accounts({ attach, running, navigate }) {
   }
 
   async function copyLine(acct) {
-    return copyText(acct.text || acct.email, acct.email);
+    return copyText(acct.text || acct.email, accountKey(acct));
   }
 
   async function copyText(text, copiedKey) {
@@ -1013,32 +1023,32 @@ export default function Accounts({ attach, running, navigate }) {
         document.execCommand("copy");
         document.body.removeChild(ta);
       }
-      setCopiedEmail(copiedKey);
-      setTimeout(() => setCopiedEmail(""), 1500);
+      setCopiedKey(copiedKey);
+      setTimeout(() => setCopiedKey(""), 1500);
     } catch {
       toast.error("复制失败，请手动复制");
     }
   }
 
-  const startTakeover = async (acctEmail, provider) => {
+  const startTakeover = async (account) => {
     if (takeoverBusyTip) return;
-    setStartingTakeoverEmail(acctEmail);
+    setStartingTakeoverKey(accountKey(account));
     const requestedAt = Date.now();
     let stage = "request";
     let pageUnavailable = false;
     const progress = (outcome) => ({
       classNames: { content: "min-w-0 flex-1" },
-      description: <TakeoverProgress email={acctEmail} requestedAt={requestedAt} stage={stage}
+      description: <TakeoverProgress email={accountLabel(account)} requestedAt={requestedAt} stage={stage}
         pageUnavailable={pageUnavailable} outcome={outcome} finishedAt={outcome ? Date.now() : null} />,
     });
     const title = "正在启动接管浏览器";
     const id = toast.loading(title, progress());
     try {
-      const info = await api.takeoverStart(acctEmail, (next) => {
+      const info = await api.takeoverStart(account, (next) => {
         if (next === "page_unavailable") pageUnavailable = true;
         else stage = next;
         toast.loading(title, { id, ...progress() });
-      }, provider);
+      });
       setTakeover({ ...info, running: true });
       refreshLists();
       toast.success("接管浏览器已就绪", {
@@ -1065,7 +1075,7 @@ export default function Accounts({ attach, running, navigate }) {
         ...progress("error"),
       });
     } finally {
-      setStartingTakeoverEmail("");
+      setStartingTakeoverKey("");
     }
   };
 
@@ -1111,7 +1121,7 @@ export default function Accounts({ attach, running, navigate }) {
   };
 
   const startEdit = (a) => {
-    setEditingEmail(a.email);
+    setEditingKey(accountKey(a));
     const base = emptyAccountForm();
     const form = Object.fromEntries(Object.keys(base).map((k) => [k, a[k] || ""]));
     // 代理地址不在代理池时默认「保持原代理」，只改其它字段不会把它清掉
@@ -1123,17 +1133,17 @@ export default function Accounts({ attach, running, navigate }) {
     if (!String(editForm.email || "").trim()) return toast.error("邮箱不能为空");
     setSaving(true);
     try {
-      const row = await api.accountUpdate(editingEmail, accountPayload(editForm));
-      if (row.email !== editingEmail) {
+      const row = await api.accountUpdate(editingAcct, accountPayload(editForm));
+      if (accountKey(row) !== editingKey) {
         setSelected((prev) => {
-          if (!prev.has(editingEmail)) return prev;
+          if (!prev.has(editingKey)) return prev;
           const next = new Set(prev);
-          next.delete(editingEmail);
-          next.add(row.email);
+          next.delete(editingKey);
+          next.add(accountKey(row));
           return next;
         });
       }
-      setEditingEmail("");
+      setEditingKey("");
       refreshLists();
       toast.success("已保存");
     } catch (e) {
@@ -1147,9 +1157,9 @@ export default function Accounts({ attach, running, navigate }) {
   const toggleClaimed = async (a) => {
     const claimed = !a.claimed_at;
     try {
-      const row = await api.setAccountClaimed(a.email, claimed);
+      const row = await api.setAccountClaimed(a, claimed);
       setAccounts((list) =>
-        list.map((x) => (x.email === a.email ? { ...x, claimed_at: row.claimed_at } : x)),
+        list.map((x) => (accountKey(x) === accountKey(a) ? { ...x, claimed_at: row.claimed_at } : x)),
       );
       toast.success(claimed ? "已标记为已获取" : "已取消「已获取」标记");
     } catch (e) {
@@ -1158,10 +1168,10 @@ export default function Accounts({ attach, running, navigate }) {
   };
 
   const confirmBatchProxy = async () => {
-    const { emails, proxyId } = batchProxy;
+    const { targets, proxyId } = batchProxy;
     setBatchProxy((s) => ({ ...s, busy: true }));
     try {
-      const res = await api.accountsBatchProxy(emails, proxyId);
+      const res = await api.accountsBatchProxy(targets, proxyId);
       const name = proxyId ? proxyById[proxyId]?.name || "所选代理" : "不使用代理";
       toast.success(`已将 ${res.updated} 个账号的代理设为「${name}」`);
       setBatchProxy(null);
@@ -1174,20 +1184,20 @@ export default function Accounts({ attach, running, navigate }) {
   };
 
   const confirmDelete = async () => {
-    const emails = deleteTargets;
+    const targets = deleteTargets;
     setDeleteTargets([]);
     try {
-      if (emails.length === 1) {
-        await api.accountDelete(emails[0]);
-        toast.success(`已删除 ${emails[0]}`);
+      if (targets.length === 1) {
+        await api.accountDelete(targets[0]);
+        toast.success(`已删除 ${accountLabel(targets[0])}`);
       } else {
-        const res = await api.accountsBatchDelete(emails);
+        const res = await api.accountsBatchDelete(targets);
         toast.success(`已删除 ${res.deleted} 个账号`);
       }
-      if (emails.includes(editingEmail)) setEditingEmail("");
+      if (targets.some((a) => accountKey(a) === editingKey)) setEditingKey("");
       setSelected((prev) => {
         const next = new Set(prev);
-        emails.forEach((e) => next.delete(e));
+        targets.forEach((a) => next.delete(accountKey(a)));
         return next;
       });
       refreshLists();
@@ -1198,7 +1208,7 @@ export default function Accounts({ attach, running, navigate }) {
     }
   };
 
-  const withSk = selectedVisible.filter((a) => a.session_key);
+  const withSk = selectedVisible.filter((a) => isClaude(a) && a.session_key);
   // 所选账号里属于多个工作空间的，可批量切换额度显示的工作空间：按组织汇总，带上账号数
   const batchUsageOrgs = (() => {
     const byUuid = new Map();
@@ -1217,8 +1227,8 @@ export default function Accounts({ attach, running, navigate }) {
   // Android 模拟器按钮：本账号在跑就打开画面；运行环境没装先弹安装确认；否则启动。
   const androidAction = (a) => {
     const st = android.status;
-    const hasEnv = (st.envs || []).includes(a.email);
-    if (st.running && st.email === a.email) {
+    const hasEnv = (st.accounts || []).some((ref) => accountKey(ref) === accountKey(a));
+    if (st.running && accountKey(st) === accountKey(a)) {
       return {
         tip: `Android 模拟器${st.phase === "running" ? "运行中" : "启动中"}，点击打开画面`,
         active: true,
@@ -1237,7 +1247,7 @@ export default function Accounts({ attach, running, navigate }) {
       tip: hasEnv
         ? "启动该账号的 Android 模拟器（数据保留在上次的状态）"
         : "为该账号创建并启动 Android 模拟器（走账号代理）",
-      onClick: () => android.start(a.email),
+      onClick: () => android.start(accountRef(a)),
     };
   };
 
@@ -1246,7 +1256,6 @@ export default function Accounts({ attach, running, navigate }) {
       <PageHeader
         icon={Users}
         title="账号管理"
-        description="查看账号的注册、存活与 OAuth 状态，管理 sessionKey、代理、浏览器接管与 Android 模拟器。"
         actions={
           <>
             {accounts.length > 0 && (
@@ -1363,6 +1372,15 @@ export default function Accounts({ attach, running, navigate }) {
             )}
           </InputGroup>
           <OptionSelect
+            aria-label="账号类型筛选"
+            className={cn("w-full sm:w-40", typeFilter !== "all" && "border-primary/60")}
+            prefix={<Users />}
+            align="end"
+            value={typeFilter}
+            options={typeOptions}
+            onValueChange={setTypeFilter}
+          />
+          <OptionSelect
             aria-label="状态筛选"
             className={cn("w-full sm:w-44", filter !== "all" && "border-primary/60")}
             prefix={<ListFilter />}
@@ -1436,6 +1454,7 @@ export default function Accounts({ attach, running, navigate }) {
                     aria-label="全选当前列表"
                   />
                 </TableHead>
+                <SortHead label="账号类型" sortKey="account_type" sort={sort} onSort={toggleSort} />
                 <SortHead label="账号" sortKey="email" sort={sort} onSort={toggleSort} />
                 <SortHead label="订阅" sortKey="plan" sort={sort} onSort={toggleSort} />
                 <SortHead label="额度" sortKey="usage" sort={sort} onSort={toggleSort} />
@@ -1448,15 +1467,16 @@ export default function Accounts({ attach, running, navigate }) {
             </TableHeader>
             <TableBody>
               {visible.map((a, i) => {
-                const isEditing = editingEmail === a.email;
-                const isSelected = selected.has(a.email);
+                const key = accountKey(a);
+                const isEditing = editingKey === key;
+                const isSelected = selected.has(key);
                 const act = androidAction(a);
                 const noSk = a.session_key ? null : "该账号没有 sessionKey";
-                const site = browserSites[a.browser_provider] || browserSites.claude;
-                const otherSites = (a.browser_providers || []).filter((p) => p !== a.browser_provider);
+                const site = browserSites[a.account_type];
+                const claude = isClaude(a);
                 return (
                   <m.tr
-                    key={a.email}
+                    key={key}
                     data-slot="table-row"
                     data-state={isSelected ? "selected" : undefined}
                     initial={{ opacity: 0 }}
@@ -1466,10 +1486,13 @@ export default function Accounts({ attach, running, navigate }) {
                   >
                     <TableCell className="pl-4">
                       <Checkbox
-                        aria-label={`选择 ${a.email}`}
+                        aria-label={`选择 ${accountLabel(a)}`}
                         checked={isSelected}
-                        onCheckedChange={() => toggleSelect(a.email)}
+                        onCheckedChange={() => toggleSelect(key)}
                       />
+                    </TableCell>
+                    <TableCell>
+                      <Badge variant="outline" className="font-medium">{site}</Badge>
                     </TableCell>
                     <TableCell>
                       <div className="flex max-w-80 min-w-0 flex-col items-start gap-0.5">
@@ -1477,7 +1500,7 @@ export default function Accounts({ attach, running, navigate }) {
                           <button
                             type="button"
                             className="min-w-0 truncate rounded-sm text-left font-medium outline-none hover:text-primary focus-visible:ring-3 focus-visible:ring-ring/50"
-                            title={`${a.email}（点击编辑）`}
+                            title={`编辑 ${accountLabel(a)}`}
                             onClick={() => startEdit(a)}
                           >
                             {a.email}
@@ -1486,7 +1509,6 @@ export default function Accounts({ attach, running, navigate }) {
                           {a.status !== "success" ? <StatusBadge status={a.status} /> : null}
                         </div>
                           <div className="flex max-w-full min-w-0 items-center gap-2 text-xs text-muted-foreground">
-                            <span className="shrink-0" title="默认接管网站">{site}</span>
                             {a.display_name ? (
                               <span className="truncate" title={a.display_name}>{a.display_name}</span>
                             ) : null}
@@ -1498,38 +1520,40 @@ export default function Accounts({ attach, running, navigate }) {
                           </div>
                       </div>
                     </TableCell>
-                    <TableCell><PlanBadge acct={a} /></TableCell>
+                    <TableCell>{claude ? <PlanBadge acct={a} /> : <Dash />}</TableCell>
                     <TableCell>
-                      <UsageCell acct={a} switching={usageSwitching.has(a.email)} onSwitchOrg={switchUsageOrg} />
+                      {claude ? <UsageCell acct={a} switching={usageSwitching.has(a.email)} onSwitchOrg={switchUsageOrg} /> : <Dash />}
                     </TableCell>
                     <TableCell>
-                      <LiveBadge status={a.check_status} checkedAt={a.checked_at} detail={a.check_detail} />
+                      {claude ? <LiveBadge status={a.check_status} checkedAt={a.checked_at} detail={a.check_detail} /> : <Dash />}
                     </TableCell>
                     <TableCell><ProxyBadge acct={a} proxyById={proxyById} /></TableCell>
                     <TableCell className={cn("sticky right-0 z-10 pr-4", STICKY_BG)}>
                       <div className="flex items-center justify-end gap-0.5">
-                        <TipButton variant="ghost" size="icon-sm"
-                          tip={noSk || "检测 sessionKey 是否有效（顺带识别套餐、刷新额度）"}
-                          onClick={() => doCheck(a.email)} disabled={!!noSk || checking === a.email}>
-                          {checking === a.email ? <Spinner /> : <HeartPulse />}
-                        </TipButton>
-                        <TipButton
-                          variant="ghost"
-                          size="icon-sm"
-                          tip={noSk || (a.access_token
-                            ? "重新授权 OAuth（属于多个组织时可选择工作空间）"
-                            : "用 sessionKey 获取 OAuth 令牌（属于多个组织时可选择工作空间）")}
-                          onClick={() => runOAuth(a.email, { pickOrg: true })}
-                          disabled={!!noSk || authorizing.has(a.email)}
-                        >
-                          {authorizing.has(a.email) ? <Spinner /> : <KeyRound />}
-                        </TipButton>
+                        {claude && <>
+                          <TipButton variant="ghost" size="icon-sm"
+                            tip={noSk || "检测 sessionKey 是否有效（顺带识别套餐、刷新额度）"}
+                            onClick={() => doCheck(a.email)} disabled={!!noSk || checking === a.email}>
+                            {checking === a.email ? <Spinner /> : <HeartPulse />}
+                          </TipButton>
+                          <TipButton
+                            variant="ghost"
+                            size="icon-sm"
+                            tip={noSk || (a.access_token
+                              ? "重新授权 OAuth（属于多个组织时可选择工作空间）"
+                              : "用 sessionKey 获取 OAuth 令牌（属于多个组织时可选择工作空间）")}
+                            onClick={() => runOAuth(a.email, { pickOrg: true })}
+                            disabled={!!noSk || authorizing.has(a.email)}
+                          >
+                            {authorizing.has(a.email) ? <Spinner /> : <KeyRound />}
+                          </TipButton>
+                        </>}
                         <TipButton variant="ghost" size="icon-sm" tip={takeoverBusyTip || `接管 ${site}`}
                           aria-label={`接管 ${site} · ${a.email}`}
                           className="text-info hover:text-info" disabled={!!takeoverBusyTip}
-                          aria-busy={startingTakeoverEmail === a.email}
-                          onClick={() => startTakeover(a.email)}>
-                          {startingTakeoverEmail === a.email ? <Spinner /> : <MonitorPlay />}
+                          aria-busy={startingTakeoverKey === key}
+                          onClick={() => startTakeover(a)}>
+                          {startingTakeoverKey === key ? <Spinner /> : <MonitorPlay />}
                         </TipButton>
                         <TipButton
                           variant={act.active ? "secondary" : "ghost"}
@@ -1541,9 +1565,9 @@ export default function Accounts({ attach, running, navigate }) {
                         >
                           <Smartphone />
                         </TipButton>
-                        <TipButton variant="ghost" size="icon-sm" tip={copiedEmail === a.email ? "已复制" : "复制账号信息"}
+                        <TipButton variant="ghost" size="icon-sm" tip={copiedKey === key ? "已复制" : "复制账号信息"}
                           onClick={() => copyLine(a)}>
-                          {copiedEmail === a.email ? <Check className="text-success" /> : <Copy />}
+                          {copiedKey === key ? <Check className="text-success" /> : <Copy />}
                         </TipButton>
                         <TipButton
                           variant={isEditing ? "secondary" : "ghost"}
@@ -1555,26 +1579,21 @@ export default function Accounts({ attach, running, navigate }) {
                         </TipButton>
                         <DropdownMenu>
                           <DropdownMenuTrigger asChild>
-                            <Button variant="ghost" size="icon-sm" aria-label={`${a.email} 的更多操作`}>
+                            <Button variant="ghost" size="icon-sm" aria-label={`${accountLabel(a)} 的更多操作`}>
                               <MoreHorizontal />
                             </Button>
                           </DropdownMenuTrigger>
                           <DropdownMenuContent align="end" className="w-44">
-                            {otherSites.map((provider) => (
-                              <DropdownMenuItem key={provider} disabled={!!takeoverBusyTip}
-                                onSelect={() => startTakeover(a.email, provider)}>
-                                <MonitorPlay /> 接管 {browserSites[provider]}
+                            {claude && (
+                              <DropdownMenuItem disabled={running} onSelect={() => doRerun(a.email)}>
+                                <RotateCcw /> 重跑注册
                               </DropdownMenuItem>
-                            ))}
-                            {otherSites.length > 0 && <DropdownMenuSeparator />}
-                            <DropdownMenuItem disabled={running} onSelect={() => doRerun(a.email)}>
-                              <RotateCcw /> 重跑注册
-                            </DropdownMenuItem>
+                            )}
                             <DropdownMenuItem onSelect={() => toggleClaimed(a)}>
                               <PackageCheck /> {a.claimed_at ? "取消已获取" : "标记已获取"}
                             </DropdownMenuItem>
                             <DropdownMenuSeparator />
-                            <DropdownMenuItem variant="destructive" onSelect={() => setDeleteTargets([a.email])}>
+                            <DropdownMenuItem variant="destructive" onSelect={() => setDeleteTargets([accountRef(a)])}>
                               <Trash2 /> 删除账号
                             </DropdownMenuItem>
                           </DropdownMenuContent>
@@ -1673,7 +1692,7 @@ export default function Accounts({ attach, running, navigate }) {
                 tip="为所选账号统一更换代理池中的代理"
                 onClick={() =>
                   setBatchProxy({
-                    emails: selectedVisible.map((a) => a.email),
+                    targets: selectedVisible.map(accountRef),
                     proxyId: "",
                     busy: false,
                   })
@@ -1684,7 +1703,7 @@ export default function Accounts({ attach, running, navigate }) {
               <Button
                 variant="destructive"
                 size="sm"
-                onClick={() => setDeleteTargets(selectedVisible.map((a) => a.email))}
+                onClick={() => setDeleteTargets(selectedVisible.map(accountRef))}
               >
                 <Trash2 /> 删除
               </Button>
@@ -1697,7 +1716,7 @@ export default function Accounts({ attach, running, navigate }) {
       </AnimatePresence>
 
       {/* 编辑账号：右侧抽屉 */}
-      <Sheet open={!!editingAcct} onOpenChange={(o) => !o && !saving && setEditingEmail("")}>
+      <Sheet open={!!editingAcct} onOpenChange={(o) => !o && !saving && setEditingKey("")}>
         <SheetContent className="w-full gap-0 data-[side=right]:sm:max-w-xl">
           {sheetAcct && (
             <>
@@ -1706,13 +1725,15 @@ export default function Accounts({ attach, running, navigate }) {
                   <Pencil className="size-4 text-primary" /> 编辑账号
                 </SheetTitle>
                 <SheetDescription className="truncate" title={sheetAcct.email}>
-                  {sheetAcct.email}
+                  {accountLabel(sheetAcct)}
                 </SheetDescription>
                 <div className="flex flex-wrap items-center gap-1.5 pt-2 text-xs">
                   {sheetAcct.plan ? <PlanBadge acct={sheetAcct} /> : null}
-                  <StatusBadge status={sheetAcct.status} />
-                  <LiveBadge status={sheetAcct.check_status} checkedAt={sheetAcct.checked_at}
-                    detail={sheetAcct.check_detail} />
+                  {isClaude(sheetAcct) && <>
+                    <StatusBadge status={sheetAcct.status} />
+                    <LiveBadge status={sheetAcct.check_status} checkedAt={sheetAcct.checked_at}
+                      detail={sheetAcct.check_detail} />
+                  </>}
                   {sheetAcct.access_token ? <OAuthBadge acct={sheetAcct} /> : null}
                   {sheetAcct.claimed_at ? <ClaimedBadge acct={sheetAcct} /> : null}
                 </div>
@@ -1726,8 +1747,8 @@ export default function Accounts({ attach, running, navigate }) {
                   proxies={proxies}
                   legacyProxy={sheetAcct.proxy || ""}
                 />
-                <UsageDetail acct={sheetAcct} switching={usageSwitching.has(sheetAcct.email)}
-                  onSwitchOrg={switchUsageOrg} />
+                {isClaude(sheetAcct) && <UsageDetail acct={sheetAcct} switching={usageSwitching.has(sheetAcct.email)}
+                  onSwitchOrg={switchUsageOrg} />}
                 {sheetAcct.access_token && (
                   <div className="rounded-lg bg-background p-3 text-xs ring-1 ring-foreground/10">
                     <div className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-muted-foreground">
@@ -1739,7 +1760,7 @@ export default function Accounts({ attach, running, navigate }) {
                     </div>
                     <div className="divide-y divide-dashed">
                       {OAUTH_COPY_FIELDS.filter(([k]) => sheetAcct[k]).map(([k, label]) => {
-                        const key = `${sheetAcct.email}:${k}`;
+                        const key = `${accountKey(sheetAcct)}:${k}`;
                         return (
                           <div key={k} className="flex items-center gap-2 py-1">
                             <span className="w-24 shrink-0 text-muted-foreground">{label}</span>
@@ -1749,10 +1770,10 @@ export default function Accounts({ attach, running, navigate }) {
                             <TipButton
                               variant="ghost"
                               size="icon-xs"
-                              tip={copiedEmail === key ? "已复制" : `复制 ${label}`}
+                              tip={copiedKey === key ? "已复制" : `复制 ${label}`}
                               onClick={() => copyText(String(sheetAcct[k]), key)}
                             >
-                              {copiedEmail === key ? <Check className="text-success" /> : <Copy />}
+                              {copiedKey === key ? <Check className="text-success" /> : <Copy />}
                             </TipButton>
                           </div>
                         );
@@ -1766,14 +1787,14 @@ export default function Accounts({ attach, running, navigate }) {
                   {saving ? <Spinner /> : <Check />}
                   {saving ? "保存中…" : "保存"}
                 </Button>
-                <Button variant="outline" onClick={() => setEditingEmail("")} disabled={saving}>
+                <Button variant="outline" onClick={() => setEditingKey("")} disabled={saving}>
                   取消
                 </Button>
                 <span className="flex-1" />
                 <Button variant="outline" onClick={() => toggleClaimed(sheetAcct)} disabled={saving}>
                   <PackageCheck /> {sheetAcct.claimed_at ? "取消已获取" : "标记已获取"}
                 </Button>
-                <Button variant="destructive" onClick={() => setDeleteTargets([sheetAcct.email])} disabled={saving}>
+                <Button variant="destructive" onClick={() => setDeleteTargets([accountRef(sheetAcct)])} disabled={saving}>
                   <Trash2 /> 删除
                 </Button>
               </SheetFooter>
@@ -1792,8 +1813,8 @@ export default function Accounts({ attach, running, navigate }) {
             </AlertDialogMedia>
             <AlertDialogTitle>删除账号？</AlertDialogTitle>
             <AlertDialogDescription>
-              {deleteTargets.length === 1 ? `将删除账号 ${deleteTargets[0]}` : `将删除选中的 ${deleteTargets.length} 个账号`}
-              及其所有网站的 Chrome 资料。此操作不可恢复。
+              {deleteTargets.length === 1 ? `将删除账号 ${accountLabel(deleteTargets[0])}` : `将删除选中的 ${deleteTargets.length} 个账号`}
+              及对应的 Chrome 资料和 Android 环境。同邮箱的其他类型不受影响。此操作不可恢复。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -1814,7 +1835,7 @@ export default function Accounts({ attach, running, navigate }) {
               <Globe className="size-4 text-primary" /> 批量设置代理
             </AlertDialogTitle>
             <AlertDialogDescription>
-              为所选的 {batchProxy?.emails.length || 0} 个账号更换代理。账号代理只能从代理池中选择。
+              为所选的 {batchProxy?.targets.length || 0} 个账号更换代理。账号代理只能从代理池中选择。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <ProxySelect
@@ -1833,7 +1854,7 @@ export default function Accounts({ attach, running, navigate }) {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-      <ExportDialog open={exportOpen} onOpenChange={setExportOpen} />
+      <ExportDialog typeFilter={typeFilter} open={exportOpen} onOpenChange={setExportOpen} />
       <AccountCreateDialog open={createOpen} onOpenChange={setCreateOpen} onCreated={refreshLists} />
       <ManualLoginDialog
         open={manualOpen}

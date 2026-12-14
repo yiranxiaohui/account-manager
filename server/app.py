@@ -31,7 +31,7 @@ from server import (
 from server.config_store import CONFIG_LOCK, save_config, to_dict
 from server.deps import AppState, default_now
 from server.runner import RunnerBusy
-from server.takeover import BROWSER_PROVIDERS, PROFILE_ONLY_PROVIDERS, TakeoverBusy, TakeoverError
+from server.takeover import PROFILE_ONLY_PROVIDERS, TakeoverBusy, TakeoverError
 from server.android import AndroidBusy, AndroidError
 from server.android_sdk import InstallError as AndroidInstallError
 from server.proxy_subscriptions import ProxySubscriptionError
@@ -378,6 +378,8 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
 
     def _account_text(row: dict) -> str:
         """与落盘 account.txt 同源的带标签导出块。"""
+        if row.get("account_type", "claude") != "claude":
+            return export.render([row], ("email", "account_type", "proxy"), "text")[0].rstrip()
         return AccountRecord(
             email=row.get("email") or "",
             sessionKey=row.get("session_key") or "",
@@ -385,6 +387,23 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
             mail_key=row.get("mail_key") or "",
             mail_base_url=row.get("mail_base_url") or "",
         ).text_export()
+
+    def _account_type(value="claude") -> str:
+        kind = value.strip().lower() if isinstance(value, str) else ""
+        if kind not in db.ACCOUNT_TYPES:
+            raise HTTPException(status_code=400, detail="不支持的账号类型")
+        return kind
+
+    def _request_type(body, query=None) -> str:
+        kind = _account_type(body.get("account_type", query if query is not None else "claude"))
+        if query is not None and kind != _account_type(query):
+            raise HTTPException(status_code=400, detail="账号类型不一致")
+        return kind
+
+    def _claude_type(value) -> str:
+        if _account_type(value) != "claude":
+            raise HTTPException(status_code=400, detail="此操作仅支持 Claude 账号")
+        return "claude"
 
     def _account_rows() -> list[dict]:
         rows = db.list_accounts(state.conn)
@@ -396,25 +415,24 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
             if e and e not in seen and r["status"] == "success":
                 seen[e] = {
                     "email": e,
+                    "account_type": "claude",
+                    "browser_provider": "claude",
                     "domain": r["domain"],
                     "last_run_id": r["id"],
                     "status": r["status"],
                 }
         return list(seen.values())
 
-    def _browser_options(row):
-        profiles = state.takeover.available_profiles(row["email"])
-        preferred = row.get("browser_provider")
-        if row.get("session_key") and "claude" not in profiles:
-            profiles.insert(0, "claude")
-        if preferred not in BROWSER_PROVIDERS:
-            preferred = profiles[0] if profiles else "claude"
-        return {"browser_provider": preferred,
-                "browser_providers": [preferred, *(p for p in profiles if p != preferred)]}
+    def _account_response(row):
+        kind = row["account_type"]
+        return {**row, "browser_provider": kind, "browser_providers": [kind],
+                "text": _account_text(row)}
 
     @app.get("/api/accounts")
-    def accounts(_=Depends(require_auth)):
-        return [{**r, **_browser_options(r), "text": _account_text(r)} for r in _account_rows()]
+    def accounts(account_type: str | None = None, _=Depends(require_auth)):
+        kind = _account_type(account_type) if account_type is not None else None
+        return [_account_response(row) for row in _account_rows()
+                if kind is None or row["account_type"] == kind]
 
     @app.get("/api/accounts/export")
     def accounts_export(
@@ -425,12 +443,14 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
         status: str | None = None,
         check_status: str | None = None,
         claimed: str | None = None,
+        account_type: str | None = None,
         _=Depends(require_auth),
     ):
         # 不带参数时与旧版「导出全部」完全一致：默认五项字段 + text 格式。
         return open_api.export_response(
             _account_rows(), fields=fields, fmt=format, sep=sep, emails=emails,
             status=status, check_status=check_status, download=True, claimed=claimed,
+            account_type=account_type,
         )
 
     @app.get("/api/export/fields")
@@ -482,7 +502,32 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
             raise HTTPException(status_code=400, detail="请求体必须是对象")
         return body
 
-    def _editable_fields(body: dict) -> dict:
+    def _account_refs(body: dict) -> list[tuple[str, str]]:
+        """批量操作用邮箱和类型定位，兼容旧版 emails 参数。"""
+        raw_refs = body.get("accounts")
+        if "accounts" in body:
+            if not isinstance(raw_refs, list) or "emails" in body:
+                raise HTTPException(status_code=400, detail="accounts 必须是对象数组")
+            refs = []
+            for item in raw_refs:
+                if (not isinstance(item, dict) or not isinstance(item.get("email"), str)
+                        or not item["email"].strip() or "account_type" not in item):
+                    raise HTTPException(status_code=400, detail="accounts 必须包含 email 和 account_type")
+                refs.append((item["email"].strip().lower(), _request_type(item, body.get("account_type"))))
+            if not refs:
+                raise HTTPException(status_code=400, detail="未选择任何账号")
+            return list(dict.fromkeys(refs))
+        emails = body.get("emails")
+        if not isinstance(emails, list) or not all(isinstance(e, str) for e in emails):
+            raise HTTPException(status_code=400, detail="emails 必须是字符串数组")
+        if not emails:
+            raise HTTPException(status_code=400, detail="未选择任何账号")
+        kind = _request_type(body)
+        return list(dict.fromkeys((email.strip().lower(), kind) for email in emails))
+
+    def _editable_fields(body: dict, kind: str) -> dict:
+        if kind != "claude" and body.get("session_key"):
+            raise HTTPException(status_code=400, detail="只有 Claude 账号支持 sessionKey")
         fields = {}
         for k in db.ACCOUNT_EDITABLE_FIELDS:
             if k in ("proxy", "proxy_id") or k not in body:
@@ -531,59 +576,58 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
 
     @app.post("/api/accounts", status_code=201)
     async def account_create(request: Request, _=Depends(require_auth)):
-        """手动新增账号。body: {email, password?, session_key?, proxy_id?, display_name?,
+        """手动新增账号。body: {email, account_type?, password?, session_key?, proxy_id?, display_name?,
         mail_key?, mail_base_url?}。proxy_id 取自代理池；邮箱已存在返回 409。"""
         body = await _json_object(request)
         email = _valid_email(body.get("email"))
-        fields = {**_editable_fields(body), **_proxy_fields(body)}
+        account_type = _request_type(body)
+        fields = {**_editable_fields(body, account_type), **_proxy_fields(body)}
         try:
-            row = db.create_account(state.conn, email, fields, created_at=state.now_fn())
+            row = db.create_account(
+                state.conn, email, fields, created_at=state.now_fn(), account_type=account_type,
+            )
         except db.AccountExists:
-            raise HTTPException(status_code=409, detail="该邮箱的账号已存在") from None
+            raise HTTPException(status_code=409, detail="该邮箱已有同类型账号") from None
         log(f"已手动新增账号：{email}")
-        return {**row, "text": _account_text(row)}
+        return _account_response(row)
 
     @app.post("/api/accounts/batch-delete")
     async def accounts_batch_delete(request: Request, _=Depends(require_auth)):
-        """批量删除。body: {emails: [...]}，返回实际删除数。"""
+        """批量删除。body: {accounts: [{email, account_type}]}。"""
         body = await _json_object(request)
-        emails = body.get("emails")
-        if not isinstance(emails, list) or not all(isinstance(e, str) for e in emails):
-            raise HTTPException(status_code=400, detail="emails 必须是字符串数组")
-        if not emails:
-            raise HTTPException(status_code=400, detail="未选择任何账号")
-        _guard_android_running(emails)
-        _guard_takeover_running(emails)
-        emails = [email for email in emails if db.get_account(state.conn, email) is not None]
-        for email in emails:
-            state.takeover.delete_profile(email)
-        deleted = db.delete_accounts(state.conn, emails)
-        for email in emails:
-            _drop_android_env(email)
+        refs = _account_refs(body)
+        _guard_android_running(refs)
+        _guard_takeover_running(refs)
+        refs = [(email, account_type) for email, account_type in refs
+                if db.get_account(state.conn, email, account_type) is not None]
+        for email, account_type in refs:
+            state.takeover.delete_profile(email, account_type)
+        deleted = db.delete_account_refs(state.conn, refs)
+        for email, kind in refs:
+            _drop_android_env(_android_key(email, kind))
         return {"ok": True, "deleted": deleted}
 
     @app.post("/api/accounts/batch-proxy")
     async def accounts_batch_proxy(request: Request, _=Depends(require_auth)):
-        """批量更换代理。body: {emails: [...], proxy_id: "代理池条目 id" | ""}。"""
+        """批量更换代理。body: {accounts: [{email, account_type}], proxy_id: "代理池条目 id" | ""}。"""
         body = await _json_object(request)
-        emails = body.get("emails")
-        if not isinstance(emails, list) or not all(isinstance(e, str) for e in emails):
-            raise HTTPException(status_code=400, detail="emails 必须是字符串数组")
-        if not emails:
-            raise HTTPException(status_code=400, detail="未选择任何账号")
+        refs = _account_refs(body)
         if "proxy_id" not in body:
             raise HTTPException(status_code=400, detail="请选择代理池中的代理")
         proxy_id, url = _resolve_account_proxy(body["proxy_id"])
-        updated = db.set_accounts_proxy(state.conn, emails, proxy_id, url)
+        updated = db.set_account_refs_proxy(state.conn, refs, proxy_id, url)
         return {"ok": True, "updated": updated}
 
     @app.patch("/api/accounts/{email}")
-    async def account_update(email: str, request: Request, _=Depends(require_auth)):
-        current = db.get_account(state.conn, email)
+    async def account_update(email: str, request: Request, account_type: str | None = None,
+                             _=Depends(require_auth)):
+        body = await _json_object(request)
+        account_type = _request_type(body, account_type)
+        current = db.get_account(state.conn, email, account_type)
         if current is None:
             raise HTTPException(status_code=404, detail="账号不存在")
-        body = await _json_object(request)
-        fields = _editable_fields(body)
+        email = current["email"]
+        fields = _editable_fields(body, account_type)
         proxy_fields = _proxy_fields(body, current)
         new_email = _valid_email(body["email"]) if "email" in body else email
         if not fields and not proxy_fields and new_email == email and not (
@@ -591,62 +635,80 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
         ):
             raise HTTPException(status_code=400, detail="没有可更新的字段")
         fields.update(proxy_fields)
-        if new_email != email:
-            if state.takeover.status().get("email") == email:
-                raise HTTPException(status_code=409, detail="该账号正在接管，请先结束接管再改邮箱")
-            _guard_takeover_running([email, new_email])
-            _guard_android_running([email])
+        if new_email.lower() != email.lower():
+            _guard_takeover_running([(email, account_type), (new_email, account_type)])
+            _guard_android_running([(email, account_type), (new_email, account_type)])
             try:
-                db.rename_account(state.conn, email, new_email)
+                db.rename_account(state.conn, email, new_email, account_type)
             except db.AccountExists:
-                raise HTTPException(status_code=409, detail="该邮箱的账号已存在") from None
+                raise HTTPException(status_code=409, detail="该邮箱已有同类型账号") from None
             try:
-                state.takeover.rename_profile(email, new_email)
+                state.takeover.rename_profile(email, new_email, account_type)
             except (TakeoverBusy, OSError):
-                db.rename_account(state.conn, new_email, email)
+                db.rename_account(state.conn, new_email, email, account_type)
                 raise HTTPException(status_code=409, detail="浏览器资料暂时无法迁移，邮箱未修改") from None
             try:
-                state.android.rename_env(email, new_email)
+                state.android.rename_env(_android_key(email, account_type),
+                                         _android_key(new_email, account_type))
             except (AndroidBusy, AndroidInstallError, OSError) as exc:
                 log(f"迁移 {email} 的 Android 环境失败：{exc}")
         if fields:
-            db.update_account_fields(state.conn, new_email, fields)
-        row = db.get_account(state.conn, new_email)
-        return {**row, "text": _account_text(row)}
+            db.update_account_fields(state.conn, new_email, fields, account_type)
+        row = db.get_account(state.conn, new_email, account_type)
+        return _account_response(row)
 
     @app.put("/api/accounts/{email}/claimed")
-    async def account_set_claimed(email: str, request: Request, _=Depends(require_auth)):
+    async def account_set_claimed(email: str, request: Request, account_type: str | None = None,
+                                  _=Depends(require_auth)):
         """面板手动标记 / 取消「已获取」。body: {"claimed": true|false}。"""
         body = await request.json() if await request.body() else {}
         claimed = body.get("claimed") if isinstance(body, dict) else None
         if not isinstance(claimed, bool):
             raise HTTPException(status_code=400, detail="claimed 必须是布尔值")
-        if not db.set_account_claimed(state.conn, email, state.now_fn() if claimed else ""):
+        account_type = _request_type(body, account_type)
+        if not db.set_account_claimed(state.conn, email, state.now_fn() if claimed else "", account_type):
             raise HTTPException(status_code=404, detail="账号不存在")
-        row = db.get_account(state.conn, email)
-        return {**row, "text": _account_text(row)}
+        row = db.get_account(state.conn, email, account_type)
+        return _account_response(row)
 
     @app.delete("/api/accounts/{email}")
-    def account_delete(email: str, _=Depends(require_auth)):
-        _guard_android_running([email])
-        _guard_takeover_running([email])
-        if db.get_account(state.conn, email) is None:
+    def account_delete(email: str, account_type: str = "claude", _=Depends(require_auth)):
+        account_type = _account_type(account_type)
+        _guard_android_running([(email, account_type)])
+        _guard_takeover_running([(email, account_type)])
+        if db.get_account(state.conn, email, account_type) is None:
             raise HTTPException(status_code=404, detail="账号不存在")
-        state.takeover.delete_profile(email)
-        if not db.delete_account(state.conn, email):
+        state.takeover.delete_profile(email, account_type)
+        if not db.delete_account(state.conn, email, account_type):
             raise HTTPException(status_code=404, detail="账号不存在")
-        _drop_android_env(email)
+        _drop_android_env(_android_key(email, account_type))
         return {"ok": True}
 
-    def _guard_takeover_running(emails) -> None:
+    def _guard_takeover_running(refs) -> None:
         try:
-            state.takeover.check_profiles_idle(emails)
+            for email, account_type in refs:
+                state.takeover.check_profiles_idle([email], account_type)
         except TakeoverBusy as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
 
-    def _guard_android_running(emails) -> None:
+    def _android_key(email, kind):
+        # 旧版 AVD 按邮箱计算目录名，保留 Claude 的原路径。
+        return email if kind == "claude" else f"{kind}:{email}"
+
+    def _android_ref(key):
+        prefix, sep, email = key.partition(":")
+        if sep and prefix in PROFILE_ONLY_PROVIDERS:
+            return {"account_type": prefix, "email": email}
+        return {"account_type": "claude", "email": key}
+
+    def _android_status(status):
+        envs = [_android_ref(key) for key in status.get("envs", [])]
+        return {**status, "envs": [r["email"] for r in envs if r["account_type"] == "claude"],
+                "accounts": envs, **(_android_ref(status["email"]) if status.get("email") else {})}
+
+    def _guard_android_running(refs) -> None:
         running = state.android.running_email()
-        if running and running in emails:
+        if running and running.lower() in {_android_key(*ref).lower() for ref in refs}:
             raise HTTPException(
                 status_code=409,
                 detail=f"「{running}」的 Android 模拟器正在运行，请先停止",
@@ -661,7 +723,10 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
             log(f"删除 {email} 的 Android 环境失败：{exc}")
 
     @app.post("/api/accounts/{email}/rerun")
-    def rerun(email: str, _=Depends(require_auth)):
+    def rerun(email: str, account_type: str = "claude", _=Depends(require_auth)):
+        account_type = _account_type(account_type)
+        if account_type != "claude":
+            raise HTTPException(status_code=400, detail="只有 Claude 账号支持重跑注册")
         try:
             rid = state.runner.start(state.config(), email=email, flow_fn=flow.run)
         except RunnerBusy:
@@ -669,8 +734,10 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
         return {"run_id": rid}
 
     @app.post("/api/accounts/{email}/check")
-    async def account_check(email: str, _=Depends(require_auth)):
-        row = db.get_account(state.conn, email)
+    async def account_check(email: str, account_type: str = "claude",
+                            _=Depends(require_auth)):
+        account_type = _claude_type(account_type)
+        row = db.get_account(state.conn, email, account_type)
         if row is None:
             raise HTTPException(status_code=404, detail="账号不存在")
         checked_at = state.now_fn()
@@ -679,9 +746,9 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
             want_usage=True, org_uuid=row.get("org_uuid") or None,
             usage_org_uuid=row.get("usage_org_uuid") or None,
         )
-        db.update_account_check(state.conn, email, res.status, checked_at)
-        plan_fields = account_plan.record(state.conn, email, res.orgs, checked_at)
-        usage_fields = account_usage.record(state.conn, email, res.usage_orgs, checked_at)
+        db.update_account_check(state.conn, email, res.status, checked_at, account_type)
+        plan_fields = account_plan.record(state.conn, email, res.orgs, checked_at, account_type)
+        usage_fields = account_usage.record(state.conn, email, res.usage_orgs, checked_at, account_type)
         if res.status == "alive":
             for org_uuid, reason in res.usage_errors.items():
                 log(f"获取用量额度失败：{email}：组织 {org_uuid[:8]}：{reason}")
@@ -692,7 +759,8 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
                 **({"usage_error": res.usage_error} if res.usage_error else {})}
 
     @app.post("/api/accounts/{email}/usage")
-    async def account_usage_switch(email: str, request: Request, _=Depends(require_auth)):
+    async def account_usage_switch(email: str, request: Request, account_type: str = "claude",
+                                   _=Depends(require_auth)):
         """切换账号显示用量额度的组织（工作空间）并立即查询该组织的用量。
 
         body {"org_uuid": "..."}：必须是账号已识别的组织（检测 sessionKey 时记录），且不是
@@ -706,7 +774,8 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
         org_uuid = org_uuid.strip()[:128] if isinstance(org_uuid, str) else ""
         if not org_uuid:
             raise HTTPException(status_code=400, detail="请指定组织")
-        row = db.get_account(state.conn, email)
+        account_type = _claude_type(account_type)
+        row = db.get_account(state.conn, email, account_type)
         if row is None:
             raise HTTPException(status_code=404, detail="账号不存在")
         org = next((item for item in plan_mod.usage_capable(account_usage.org_items(row))
@@ -720,19 +789,21 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
         )
         if error:
             log(f"获取用量额度失败：{email}：组织 {org_uuid[:8]}：{error}")
-        fields = account_usage.select(state.conn, email, org_uuid, summary, now)
+        fields = account_usage.select(state.conn, email, org_uuid, summary, now, account_type)
         if not fields:
             raise HTTPException(status_code=404, detail="账号不存在")
         return {**fields, **({"usage_error": error} if error else {})}
 
     @app.get("/api/accounts/{email}/oauth/organizations")
     async def account_oauth_orgs(email: str, preferred: str | None = None,
+                                 account_type: str = "claude",
                                  _=Depends(require_auth)):
         """列出账号可授权的组织（工作空间），供授权前选择。
 
         preferred：偏好的组织 uuid（影响返回的 default），不填时用账号上次授权的组织。
         """
-        row = db.get_account(state.conn, email)
+        account_type = _claude_type(account_type)
+        row = db.get_account(state.conn, email, account_type)
         if row is None:
             raise HTTPException(status_code=404, detail="账号不存在")
         if not row.get("session_key"):
@@ -741,6 +812,7 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
             return await asyncio.to_thread(
                 oauth_acquire.list_orgs, state.conn, email, now=state.now_fn(),
                 preferred=(preferred or "").strip()[:128] or None,
+                account_type=account_type,
             )
         except oauth_acquire.AccountNotFound:
             raise HTTPException(status_code=404, detail="账号不存在") from None
@@ -749,13 +821,15 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
             raise HTTPException(status_code=422, detail=f"获取组织列表失败：{exc}") from None
 
     @app.post("/api/accounts/{email}/oauth")
-    async def account_oauth(email: str, request: Request, _=Depends(require_auth)):
+    async def account_oauth(email: str, request: Request, account_type: str = "claude",
+                            _=Depends(require_auth)):
         """用账号的 sessionKey 自动完成 Claude OAuth 授权，令牌写库并返回账号行。
 
         body 可选 {"org_uuid": "..."} 指定授权的组织（工作空间）。
         """
         org_uuid = await oauth_acquire.read_org_uuid(request)
-        row = db.get_account(state.conn, email)
+        account_type = _claude_type(account_type)
+        row = db.get_account(state.conn, email, account_type)
         if row is None:
             raise HTTPException(status_code=404, detail="账号不存在")
         if not row.get("session_key"):
@@ -763,7 +837,7 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
         try:
             row = await asyncio.to_thread(
                 oauth_acquire.acquire, state.conn, email, now=state.now_fn(),
-                org_uuid=org_uuid,
+                org_uuid=org_uuid, account_type=account_type,
             )
         except oauth_acquire.AccountNotFound:
             raise HTTPException(status_code=404, detail="账号不存在") from None
@@ -771,7 +845,7 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
             log(f"OAuth 授权失败：{email}：{exc}")
             raise HTTPException(status_code=422, detail=f"OAuth 授权失败：{exc}") from None
         log(f"已获取 OAuth 令牌：{email}（过期 {row.get('oauth_expires_at') or '未知'}）")
-        return {**row, "text": _account_text(row)}
+        return _account_response(row)
 
     @app.post("/api/takeover/start")
     async def takeover_start(request: Request, _=Depends(require_auth)):
@@ -790,15 +864,13 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
         if not isinstance(raw_email, str):
             raise HTTPException(status_code=400, detail="email 必须是字符串")
         raw_email = raw_email.strip()
-        row = db.get_browser_account(state.conn, raw_email) if raw_email else None
+        provider = _request_type(body, body.get("provider"))
+        if "provider" in body and _account_type(body["provider"]) != provider:
+            raise HTTPException(status_code=400, detail="账号类型不一致")
+        row = db.get_account(state.conn, raw_email, provider) if raw_email else None
         if not manual and row is None:
             raise HTTPException(status_code=404, detail="账号不存在")
         email = row["email"] if row else (_valid_email(raw_email) if raw_email else "")
-        provider = body.get("provider")
-        if "provider" not in body:
-            provider = "claude" if manual else _browser_options(row)["browser_provider"]
-        if provider not in BROWSER_PROVIDERS:
-            raise HTTPException(status_code=400, detail="不支持的接管平台")
         if not email and provider in PROFILE_ONLY_PROVIDERS:
             raise HTTPException(status_code=400, detail="请输入账号邮箱")
         proxy_id = ""
@@ -816,14 +888,17 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
                     idle_timeout_s=cfg.takeover_idle_timeout_min * 60,
                     notify=_external_auth_notify(cfg, email), **kwargs,
                 )
-                if email and (manual or row.get("browser_provider") != provider):
+                if email and manual:
                     try:
                         db.save_browser_account(state.conn, email, provider, created_at=state.now_fn(),
                                                 proxy_id=proxy_id, proxy=proxy if proxy_id else "")
                     except Exception:
                         state.takeover.stop()
                         raise
-                return {**info, "mode": mode, "login_email": email, "provider": provider}
+                return {
+                    **info, "mode": mode, "login_email": email,
+                    "provider": provider, "account_type": provider,
+                }
             except TakeoverBusy:
                 raise HTTPException(status_code=409, detail="已有接管会话，请先结束")
             except HTTPException:
@@ -888,12 +963,14 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
                     )
                 except ValueError:
                     pass  # 地址无法放进代理池（旧数据）：照旧保存，等用户改选
-            existing = db.get_browser_account(state.conn, email)
+            account_type = _claude_type(ctx["account_type"])
+            existing = db.get_account(state.conn, email, account_type)
             created = existing is None
             if created:
                 db.upsert_account(
                     state.conn, email, email.split("@", 1)[1], "", "", None, "success",
                     session_key=session_key, proxy=proxy, proxy_id=proxy_id, created_at=now,
+                    account_type=account_type,
                 )
             else:
                 email = existing["email"]
@@ -901,9 +978,9 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
                 if proxy:
                     fields["proxy"] = proxy
                     fields["proxy_id"] = proxy_id
-                db.update_account_fields(state.conn, email, fields)
-            db.update_account_check(state.conn, email, check_status, now)
-            account_plan.record(state.conn, email, probed.orgs, now)
+                db.update_account_fields(state.conn, email, fields, account_type)
+            db.update_account_check(state.conn, email, check_status, now, account_type)
+            account_plan.record(state.conn, email, probed.orgs, now, account_type)
             state.takeover.mark_saved(email=email, session_key=session_key)
             log(f"已从接管浏览器取得 sessionKey 并{'新建' if created else '更新'}账号：{email}")
             notes = []
@@ -917,6 +994,7 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
                 "saved": True,
                 "created": created,
                 "email": email,
+                "account_type": account_type,
                 "check_status": check_status,
                 "check_detail": check_detail,
                 "note": "；".join(notes),
@@ -940,7 +1018,8 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
             )
 
         email = str(info["email"])
-        row = db.get_account(state.conn, email)
+        account_type = _claude_type(info.get("account_type", "claude"))
+        row = db.get_account(state.conn, email, account_type)
         if row is None:
             raise HTTPException(status_code=404, detail="账号不存在")
 
@@ -1017,7 +1096,7 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
                     mail_base_url = cfg.anymail_base_url
                     repaired_fields = {"mail_key": "", "mail_base_url": ""}
                     log(f"未能为 {email} 派生新子 Key，已改用 AnyMail 主 Key。")
-                db.update_account_fields(state.conn, email, repaired_fields)
+                db.update_account_fields(state.conn, email, repaired_fields, account_type)
 
         try:
             session_key = await asyncio.to_thread(
@@ -1038,15 +1117,15 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
         check_status, check_detail = probed.status, probed.detail
         checked_at = state.now_fn()
         if check_status == "dead":
-            db.update_account_check(state.conn, email, check_status, checked_at)
+            db.update_account_check(state.conn, email, check_status, checked_at, account_type)
             raise HTTPException(
                 status_code=422,
                 detail=f"重新登录取得的 sessionKey 仍不可用：{check_detail}",
             )
 
-        db.update_account_fields(state.conn, email, {"session_key": session_key})
-        db.update_account_check(state.conn, email, check_status, checked_at)
-        account_plan.record(state.conn, email, probed.orgs, checked_at)
+        db.update_account_fields(state.conn, email, {"session_key": session_key}, account_type)
+        db.update_account_check(state.conn, email, check_status, checked_at, account_type)
+        account_plan.record(state.conn, email, probed.orgs, checked_at, account_type)
         # 让自动取 sk 的轮询认得这把新 Key，不再重复检测/入库。
         state.takeover.mark_saved(email=email, session_key=session_key)
         return {
@@ -1107,7 +1186,7 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
     @app.get("/api/android")
     def android_status(_=Depends(require_auth)):
         """Android 模拟器状态：运行环境是否安装、KVM 是否可用、当前会话与已建环境的账号。"""
-        return state.android.status()
+        return _android_status(state.android.status())
 
     @app.post("/api/android/install")
     def android_install(_=Depends(require_auth)):
@@ -1122,7 +1201,8 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
         email = body.get("email")
         if not isinstance(email, str) or not email.strip():
             raise HTTPException(status_code=400, detail="email 不能为空")
-        row = db.get_account(state.conn, email.strip())
+        kind = _request_type(body)
+        row = db.get_account(state.conn, email.strip(), kind)
         if row is None:
             raise HTTPException(status_code=404, detail="账号不存在")
         proxy = row.get("proxy") or ""
@@ -1133,12 +1213,13 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
             )
         cfg = state.config()
         try:
-            return await asyncio.to_thread(
+            status = await asyncio.to_thread(
                 state.android.start,
-                email=row["email"],
+                email=_android_key(row["email"], kind),
                 proxy=proxy,
                 idle_timeout_s=cfg.android_idle_timeout_min * 60,
             )
+            return _android_status(status)
         except AndroidBusy as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
         except AndroidError as exc:

@@ -206,6 +206,46 @@ def test_patch_404_on_missing_account(tmp_path):
     assert c.patch("/api/accounts/nope@x.com", json={"proxy_id": "p-new"}).status_code == 404
 
 
+def test_same_email_typed_operations(tmp_path):
+    app, c = _client(tmp_path)
+    conn = app.state.cr.conn
+    email = "a@x.com"
+    original = db.get_account(conn, email)
+    google = {"email": email, "account_type": "google"}
+    chat = {"email": email, "account_type": "chatgpt"}
+    for ref in [google, chat]:
+        assert c.post("/api/accounts", json=ref).status_code == 201
+        assert c.post("/api/accounts", json=ref).status_code == 409
+    base = f"/api/accounts/{email}"
+    assert c.patch(base, json={"account_type": "google", "display_name": "g"}).is_success
+    assert c.put(base + "/claimed?account_type=google", json={"claimed": True}).is_success
+    assert c.patch(base + "?account_type=chatgpt", json={"session_key": "bad"}).status_code == 400
+    assert c.delete(base + "?account_type=invalid").status_code == 400
+    for action in ("check", "usage", "oauth", "rerun"):
+        assert c.post(base + f"/{action}?account_type=chatgpt", json={"org_uuid": "x"}).status_code == 400
+    assert c.get(base + "/oauth/organizations?account_type=google").status_code == 400
+    assert c.post("/api/accounts/batch-delete", json={"accounts": [chat, {"email": email}]}).status_code == 400
+    result = c.post("/api/accounts/batch-proxy", json={"accounts": [google, chat, chat], "proxy_id": "p-3"})
+    assert result.json()["updated"] == 2
+    assert c.post("/api/accounts/batch-proxy", json={"accounts": [chat], "proxy_id": "p-new"}).json()["updated"] == 1
+    cfg = app.state.cr.config()
+    from server.config_store import save_config
+    save_config(app.state.cr.config_path, {"saved_proxies": [
+        {**p, "url": "socks5://changed:3"} if p["id"] == "p-3" else p for p in cfg.saved_proxies
+    ]})
+    app.state.cr.reconcile_account_proxies()
+    row, = c.get("/api/accounts?account_type=google").json()
+    assert row["display_name"] == "g" and row["claimed_at"] and row["proxy"] == "socks5://changed:3"
+    assert db.get_account(conn, email, "chatgpt")["proxy_id"] == "p-new"
+    assert db.get_account(conn, email) == original
+    exported = c.get("/api/accounts/export", params={
+        "account_type": "google", "format": "json", "fields": "email,account_type",
+    })
+    assert exported.json() == [google]
+    assert c.post("/api/accounts/batch-delete", json={"accounts": [chat, google]}).json()["deleted"] == 2
+    assert db.list_accounts(conn) == [original]
+
+
 def test_delete_account(tmp_path):
     app, c = _client(tmp_path)
     r = c.request("DELETE", "/api/accounts/a@x.com")
@@ -242,20 +282,21 @@ def test_browser_profile_conflict_rolls_back_email_rename(tmp_path):
         assert (manager.profile_path(email) / "retained-state").read_text() == email
 
 
-def test_rename_conflict_in_one_site_preserves_all_profiles(tmp_path):
+def test_other_site_profile_does_not_block_rename_or_get_deleted(tmp_path):
     app, c = _client(tmp_path)
     manager = app.state.cr.takeover
     for site in ("claude", "chatgpt", "google"):
         manager.profile_path("a@x.com", provider=site).mkdir(parents=True)
     occupied = manager.profile_path("new@x.com", provider="google")
     occupied.mkdir()
-    assert c.patch("/api/accounts/a@x.com", json={"email": "new@x.com"}).status_code == 409
-    assert db.get_account(app.state.cr.conn, "a@x.com") is not None
-    assert manager.available_profiles("a@x.com") == ["claude", "chatgpt", "google"]
-    assert manager.available_profiles("new@x.com") == ["google"]
+    assert c.patch("/api/accounts/a@x.com", json={"email": "new@x.com"}).status_code == 200
+    assert db.get_account(app.state.cr.conn, "a@x.com") is None
+    assert manager.available_profiles("a@x.com") == ["chatgpt", "google"]
+    assert manager.available_profiles("new@x.com") == ["claude", "google"]
     result = c.post("/api/accounts/batch-delete", json={"emails": ["a@x.com", "new@x.com"]})
     assert result.json()["deleted"] == 1
-    assert not manager.available_profiles("a@x.com")
+    assert manager.available_profiles("a@x.com") == ["chatgpt", "google"]
+    assert manager.available_profiles("new@x.com") == ["google"]
     assert occupied.exists()
 
 

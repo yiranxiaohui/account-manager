@@ -1,3 +1,5 @@
+import { accountRef, accountUrl } from "./lib/account.js";
+
 // 会话失效（401）全局广播：App 监听后踢回登录页，
 // 避免密码改了/cookie 过期后面板还停在空壳界面上。
 export const SESSION_EXPIRED_EVENT = "cr:session-expired";
@@ -58,11 +60,11 @@ async function uploadOAuth(path, upload, params = {}, settings) {
   }).then(j);
 }
 
-async function takeoverStart(email, onStage, provider) {
+async function takeoverStart(account, onStage) {
   const response = await fetch("/api/takeover/start", {
     method: "POST",
     headers: { "content-type": "application/json", accept: "application/x-ndjson" },
-    body: JSON.stringify({ email, provider }),
+    body: JSON.stringify(accountRef(account)),
   });
   if (!response.ok || !response.headers.get("content-type")?.includes("application/x-ndjson")) {
     return j(response);
@@ -149,53 +151,53 @@ export const api = {
       body: JSON.stringify(fields),
     }).then(j),
 
-  accountsBatchDelete: (emails) =>
+  accountsBatchDelete: (accounts) =>
     fetch("/api/accounts/batch-delete", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ emails }),
+      body: JSON.stringify({ accounts: accounts.map(accountRef) }),
     }).then(j),
 
   // proxyId 为代理池条目 id，空串表示不使用代理
-  accountsBatchProxy: (emails, proxyId) =>
+  accountsBatchProxy: (accounts, proxyId) =>
     fetch("/api/accounts/batch-proxy", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ emails, proxy_id: proxyId }),
+      body: JSON.stringify({ accounts: accounts.map(accountRef), proxy_id: proxyId }),
     }).then(j),
 
-  accountUpdate: (email, fields) =>
-    fetch(`/api/accounts/${encodeURIComponent(email)}`, {
+  accountUpdate: (account, fields) =>
+    fetch(accountUrl(account), {
       method: "PATCH",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(fields),
     }).then(j),
 
-  accountDelete: (email) =>
-    fetch(`/api/accounts/${encodeURIComponent(email)}`, {
+  accountDelete: (account) =>
+    fetch(accountUrl(account), {
       method: "DELETE",
     }).then(j),
 
   rerun: (email) =>
-    fetch(`/api/accounts/${encodeURIComponent(email)}/rerun`, {
+    fetch(accountUrl({ email, account_type: "claude" }, "/rerun"), {
       method: "POST",
     }).then(j),
 
-  setAccountClaimed: (email, claimed) =>
-    fetch(`/api/accounts/${encodeURIComponent(email)}/claimed`, {
+  setAccountClaimed: (account, claimed) =>
+    fetch(accountUrl(account, "/claimed"), {
       method: "PUT",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ claimed }),
     }).then(j),
 
   checkAccount: (email) =>
-    fetch(`/api/accounts/${encodeURIComponent(email)}/check`, {
+    fetch(accountUrl({ email, account_type: "claude" }, "/check"), {
       method: "POST",
     }).then(j),
 
   // 切换账号额度显示的工作空间（组织）并立即查询它的用量；查不到时回包带 usage_error
   switchUsageOrg: (email, orgUuid) =>
-    fetch(`/api/accounts/${encodeURIComponent(email)}/usage`, {
+    fetch(accountUrl({ email, account_type: "claude" }, "/usage"), {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ org_uuid: orgUuid }),
@@ -203,14 +205,12 @@ export const api = {
 
   accountOAuthOrgs: (email, preferred) =>
     fetch(
-      `/api/accounts/${encodeURIComponent(email)}/oauth/organizations${
-        preferred ? `?${new URLSearchParams({ preferred })}` : ""
-      }`,
+      accountUrl({ email, account_type: "claude" }, "/oauth/organizations", preferred ? { preferred } : {}),
     ).then(j),
 
   // orgUuid 为空时由后端按「上次授权的组织 → team → 第一个」选择
   accountOAuth: (email, orgUuid) =>
-    fetch(`/api/accounts/${encodeURIComponent(email)}/oauth`, {
+    fetch(accountUrl({ email, account_type: "claude" }, "/oauth"), {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(orgUuid ? { org_uuid: orgUuid } : {}),
@@ -252,7 +252,7 @@ export const api = {
       body: JSON.stringify(body),
     }).then(j),
 
-  // { usage: { 代理池条目 id: 绑定的账号数 }, accounts: { 代理池条目 id: [{ email, display_name, check_status }] } }
+  // { usage: { 代理池条目 id: 绑定的账号数 }, accounts: { 代理池条目 id: [{ email, account_type, display_name, check_status }] } }
   proxyUsage: () => fetch("/api/proxies/usage").then(j),
 
   proxySubscriptions: () => fetch("/api/proxy-subscriptions").then(j),
@@ -318,11 +318,11 @@ export const api = {
 
   androidInstall: () => fetch("/api/android/install", { method: "POST" }).then(j),
 
-  androidStart: (email) =>
+  androidStart: (account) =>
     fetch("/api/android/start", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ email }),
+      body: JSON.stringify(accountRef(account)),
     }).then(j),
 
   androidStop: () => fetch("/api/android/stop", { method: "POST" }).then(j),

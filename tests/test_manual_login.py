@@ -288,9 +288,12 @@ def test_saved_browser_survives_restart_before_any_capture(env, tmp_path, provid
     (path / "state").write_text(provider)
     assert first.get("provider", "claude") == provider
     assert first["proxy"]
-    assert c.delete(f"/api/accounts/{email}").status_code == 409
-    assert c.patch(f"/api/accounts/{email}", json={"email": "new@x.com"}).status_code == 409
-    assert c.post("/api/accounts/batch-delete", json={"emails": [email]}).status_code == 409
+    assert c.get("/api/takeover").json()["account_type"] == provider
+    ref = {"email": email, "account_type": provider}
+    url = f"/api/accounts/{email}?account_type={provider}"
+    assert c.delete(url).status_code == 409
+    assert c.patch(url, json={"email": "new@x.com"}).status_code == 409
+    assert c.post("/api/accounts/batch-delete", json={"accounts": [ref]}).status_code == 409
     if provider != "claude":
         assert c.post("/api/takeover/capture").status_code == 409
         assert c.post("/api/takeover/relogin").status_code == 409
@@ -303,7 +306,7 @@ def test_saved_browser_survives_restart_before_any_capture(env, tmp_path, provid
         assert row["email"] == email and not row["session_key"]
         assert row["browser_providers"] == [provider]
         assert row["proxy_id"] == "p1"
-        response = client.post("/api/takeover/start", json={"email": email})
+        response = client.post("/api/takeover/start", json=ref)
         assert response.status_code == 200
         assert response.json()["provider"] == provider
         assert response.json()["mode"] == ("account" if provider == "claude" else provider)
@@ -331,23 +334,34 @@ def test_same_email_keeps_profiles_and_account_fields(env):
         (path / "state").write_text(provider)
         c.post("/api/takeover/stop")
     assert profiles["google"] != profiles["chatgpt"]
-    row, = c.get("/api/accounts").json()
-    assert row["browser_provider"] == "google"
-    assert set(row["browser_providers"]) == {"claude", "chatgpt", "google"}
+    rows = c.get("/api/accounts").json()
+    assert len(rows) == 3
+    by_type = {r["account_type"]: r for r in rows}
+    assert set(by_type) == {"claude", "chatgpt", "google"}
+    for kind, row in by_type.items():
+        assert row["browser_providers"] == [kind]
+        if kind != "claude":
+            assert not row["session_key"] and not row["mail_key"]
+    row = by_type["claude"]
     assert row["created_at"] == row["display_name"] == "original"
     assert row["session_key"] == "sk-original" and row["mail_key"] == "mail"
     assert c.post("/api/takeover/start", json={"email": email, "provider": "claude"}).is_success
     assert env["browsers"][-1].kwargs["session_key"] == "sk-original"
     c.post("/api/takeover/stop")
-    assert c.get("/api/accounts").json()[0]["browser_provider"] == "claude"
+    for kind, path in profiles.items():
+        assert c.post("/api/takeover/start", json={"email": email, "account_type": kind}).is_success
+        assert env["browsers"][-1].kwargs["profile_dir"] == path
+        assert not env["browsers"][-1].kwargs["session_key"]
+        c.post("/api/takeover/stop")
     new = "changed@example.com"
-    assert c.patch(f"/api/accounts/{email}", json={"email": new}).is_success
+    assert c.patch(f"/api/accounts/{email}?account_type=google", json={"email": new}).is_success
     manager = env["app"].state.cr.takeover
-    for provider, old in profiles.items():
-        assert not old.exists()
-        assert (manager.profile_path(new, provider=provider) / "state").read_text() == provider
-    assert c.delete(f"/api/accounts/{new}").is_success
+    assert not profiles["google"].exists()
+    assert (manager.profile_path(new, provider="google") / "state").read_text() == "google"
+    assert c.delete(f"/api/accounts/{new}?account_type=google").is_success
     assert not manager.available_profiles(new)
+    assert (profiles["chatgpt"] / "state").read_text() == "chatgpt"
+    assert db.get_account(_conn(env), email)["session_key"] == "sk-original"
 
 
 def test_manual_failure_does_not_save_or_change_accounts(env, monkeypatch):
@@ -376,8 +390,9 @@ def test_legacy_case_and_profile_are_reused(env):
     path = manager.profile_path(email, provider="google")
     path.mkdir(parents=True)
     (path / "state").write_text("old")
-    assert c.get("/api/accounts").json()[0]["browser_provider"] == "google"
-    assert c.post("/api/takeover/start", json={"email": email}).is_success
+    assert c.get("/api/accounts").json()[0]["browser_provider"] == "claude"
+    assert c.post("/api/takeover/start", json={"email": email, "provider": "google"}).status_code == 404
+    assert c.post("/api/takeover/manual", json={"email": email, "provider": "google"}).is_success
     assert env["browsers"][-1].kwargs["profile_dir"] == path
     c.post("/api/takeover/stop")
     assert c.post("/api/takeover/manual", json={"email": email.lower()}).is_success
@@ -385,6 +400,7 @@ def test_legacy_case_and_profile_are_reused(env):
     env["result"]["value"] = ("alive", "ok", email.lower())
     result = c.post("/api/takeover/capture").json()
     assert not result["created"] and result["email"] == email
-    row, = db.list_accounts(_conn(env))
+    assert len(db.list_accounts(_conn(env))) == 2
+    row = db.get_account(_conn(env), email)
     assert row["email"] == email and row["display_name"] == "old"
     assert (path / "state").read_text() == "old"

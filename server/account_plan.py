@@ -11,23 +11,23 @@ from account_manager import plan
 from server import db
 
 
-def record(conn, email: str, orgs, now: str) -> dict:
+def record(conn, email: str, orgs, now: str, account_type: str = "claude") -> dict:
     """按组织列表更新账号套餐，返回要合并进账号行的字段；没有组织信息时返回 {}。"""
     items = plan.org_items(orgs)
     if not items:
         return {}
-    row = db.get_account(conn, email)
+    row = db.get_account(conn, email, account_type)
     if row is None:
         return {}
     primary = plan.primary_plan(items, row.get("org_uuid") or None)
     text = json.dumps(items, ensure_ascii=False)
-    db.update_account_plan(conn, email, primary, text, now)
+    db.update_account_plan(conn, email, primary, text, now, account_type)
     return {"plan": primary, "plan_orgs": text, "plan_checked_at": now}
 
 
-def refresh_primary(conn, email: str) -> None:
+def refresh_primary(conn, email: str, account_type: str = "claude") -> None:
     """授权的组织变了之后，按已保存的组织列表重算主套餐（不发请求）。"""
-    row = db.get_account(conn, email)
+    row = db.get_account(conn, email, account_type)
     if row is None or not row.get("plan_orgs"):
         return
     try:
@@ -40,4 +40,4 @@ def refresh_primary(conn, email: str) -> None:
                                 row.get("org_uuid") or None)
     if primary and primary != row.get("plan"):
         db.update_account_plan(conn, email, primary, row["plan_orgs"],
-                               row.get("plan_checked_at") or "")
+                               row.get("plan_checked_at") or "", account_type)

@@ -198,7 +198,11 @@ def _split(raw: str | None) -> list[str]:
 
 
 def export_response(rows, *, fields, fmt, sep, emails, status, check_status,
-                    download: bool, claimed=None) -> Response:
+                    download: bool, claimed=None, account_type=None) -> Response:
+    if account_type is not None:
+        if account_type not in db.ACCOUNT_TYPES:
+            raise HTTPException(status_code=400, detail="不支持的账号类型")
+        rows = [r for r in rows if r.get("account_type", "claude") == account_type]
     try:
         keys = export.parse_fields(fields)
         fmt = export.parse_format(fmt)
@@ -211,7 +215,9 @@ def export_response(rows, *, fields, fmt, sep, emails, status, check_status,
         check_status=check_status or None, claimed=claimed_filter,
     )
     if fmt == "sub2api":  # sub2api 只导入已授权的账号
-        picked = [r for r in picked if r.get("access_token")]
+        picked = [r for r in picked if r.get("account_type", "claude") == "claude" and r.get("access_token")]
+    elif fields is None and any(r.get("account_type", "claude") != "claude" for r in picked):
+        keys = (*keys, "account_type")
     body, media = export.render(picked, keys, fmt, sep=sep)
     headers = {"X-Total-Count": str(len(picked))}
     if download:
@@ -345,6 +351,7 @@ def register_open_api(app: FastAPI, state, *, start_registration, account_rows) 
                             json_schema_extra={"enum": list(export.FORMATS)}),
         sep: str | None = Query(None, description="format=line 的分隔符，默认 ----"),
         emails: str | None = Query(None, description="只导出这些邮箱（逗号分隔，不区分大小写）"),
+        account_type: str | None = Query(None, description="账号类型，可选 claude、chatgpt、google"),
         status: str | None = Query(None, description="注册状态：success / needs_manual"),
         check_status: str | None = Query(
             None, description="最近检测结果：alive / dead / blocked / error"),
@@ -357,6 +364,7 @@ def register_open_api(app: FastAPI, state, *, start_registration, account_rows) 
         return export_response(
             account_rows(), fields=fields, fmt=format, sep=sep, emails=emails,
             status=status, check_status=check_status, download=False, claimed=claimed,
+            account_type=account_type,
         )
 
     @app.post(
@@ -403,6 +411,8 @@ def register_open_api(app: FastAPI, state, *, start_registration, account_rows) 
         return result
 
     def account_with_sk(body) -> dict:
+        if isinstance(body, dict) and body.get("account_type", "claude") != "claude":
+            raise HTTPException(status_code=400, detail="此操作仅支持 Claude 账号")
         email = body.get("email") if isinstance(body, dict) else None
         if not isinstance(email, str) or not email.strip():
             raise HTTPException(status_code=400, detail="email 必须是非空字符串")

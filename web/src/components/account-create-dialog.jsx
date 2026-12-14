@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { Plus, UserPlus } from "lucide-react";
 import { api } from "../api.js";
+import { accountLabel, accountTypes, isClaude } from "@/lib/account";
+import { OptionSelect } from "@/components/option-select";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -28,12 +30,15 @@ export const ACCOUNT_FIELDS = [
   ["mail_key", "收件 Key (mailKey)", "AnyMail 子 Key", true, true],
 ];
 
-export const emptyAccountForm = () =>
-  Object.fromEntries(ACCOUNT_FIELDS.map(([k]) => [k, ""]));
+export const emptyAccountForm = () => ({
+  account_type: "claude",
+  ...Object.fromEntries(ACCOUNT_FIELDS.map(([k]) => [k, ""])),
+});
 
 // 提交前去掉「保持原代理」占位：不提交 proxy_id = 不改代理
 export function accountPayload(form) {
   const body = { ...form };
+  if (!isClaude(form)) delete body.session_key;
   if (body.proxy_id === KEEP_PROXY) delete body.proxy_id;
   return body;
 }
@@ -56,7 +61,14 @@ export function useSavedProxies(active = true) {
 export function AccountFields({ form, setForm, disabled, idPrefix, proxies, legacyProxy = "" }) {
   return (
     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-      {ACCOUNT_FIELDS.map(([key, label, hint, wide, mono]) => (
+      {idPrefix === "create" && (
+        <div className="flex min-w-0 flex-col gap-1.5 sm:col-span-2">
+          <Label htmlFor="create-type" className="text-xs text-muted-foreground">账号类型</Label>
+          <OptionSelect id="create-type" value={form.account_type} options={accountTypes}
+            disabled={disabled} onValueChange={(account_type) => setForm((f) => ({ ...f, account_type }))} />
+        </div>
+      )}
+      {ACCOUNT_FIELDS.filter(([key]) => key !== "session_key" || isClaude(form)).map(([key, label, hint, wide, mono]) => (
         <div key={key} className={`flex min-w-0 flex-col gap-1.5 ${wide ? "sm:col-span-2" : ""}`}>
           <Label htmlFor={`${idPrefix}-${key}`} className="gap-1 text-xs text-muted-foreground">
             {label}
@@ -73,7 +85,7 @@ export function AccountFields({ form, setForm, disabled, idPrefix, proxies, lega
                 onChange={(v) => setForm((f) => ({ ...f, proxy_id: v }))}
               />
               <span className="text-xs text-muted-foreground">
-                只能选择<a className="text-primary underline-offset-4 hover:underline" href="#/proxies">代理池</a>中的代理；检测、接管、OAuth 都会走它。
+                <a className="text-primary underline-offset-4 hover:underline" href="#/proxies">管理代理池</a>
               </span>
             </>
           ) : (
@@ -107,14 +119,14 @@ export function AccountCreateDialog({ open, onOpenChange, onCreated }) {
     setBusy(true);
     try {
       const row = await api.accountCreate(accountPayload(form));
-      toast.success(`已新增账号：${row.email}`);
+      toast.success(`已新增 ${accountLabel(row)}`);
       onOpenChange(false);
       onCreated?.(row);
     } catch (e) {
       if (e?.status === 401) return;
       toast.error(
         e.status === 409
-          ? "该邮箱的账号已存在"
+          ? "该邮箱已有同类型账号"
           : e.body?.detail || `新增失败（${e.status || "?"}）`,
       );
     } finally {

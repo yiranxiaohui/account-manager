@@ -121,18 +121,18 @@ def reconcile(conn, config_path) -> dict:
         by_id = {e["id"]: e for e in entries}
         names = {e.get("name") for e in entries}
         created: list[dict] = []
-        updates: list[tuple[str, str, str]] = []  # (proxy_id, proxy, email)
-        rows = conn.execute("SELECT email, proxy, proxy_id FROM accounts").fetchall()
+        updates: list[tuple[str, str, str, str]] = []  # (proxy_id, proxy, email, account_type)
+        rows = conn.execute("SELECT email, proxy, proxy_id, account_type FROM accounts").fetchall()
         for row in rows:
             email, url, pid = row[0], (row[1] or "").strip(), (row[2] or "").strip()
             if pid and pid in by_id:
                 if row[1] != by_id[pid]["url"]:
-                    updates.append((pid, by_id[pid]["url"], email))
+                    updates.append((pid, by_id[pid]["url"], email, row[3]))
                     stats["synced"] += 1
                 continue
             if not url:
                 if pid or row[1]:
-                    updates.append(("", "", email))
+                    updates.append(("", "", email, row[3]))
                     stats["cleared"] += 1
                 continue
             entry = find_entry(entries, url)
@@ -145,13 +145,13 @@ def reconcile(conn, config_path) -> dict:
                 by_id[entry["id"]] = entry
                 created.append(entry)
                 stats["created"] += 1
-            updates.append((entry["id"], entry["url"], email))
+            updates.append((entry["id"], entry["url"], email, row[3]))
             stats["bound"] += 1
         if created:
             # 先落代理池再改账号：配置写失败时账号保持原样，下次启动重试。
             save_config(config_path, {"saved_proxies": entries})
         if updates:
-            conn.executemany("UPDATE accounts SET proxy_id=?, proxy=? WHERE email=?", updates)
+            conn.executemany("UPDATE accounts SET proxy_id=?, proxy=? WHERE email=? AND account_type=?", updates)
             conn.commit()
     if stats:
         parts = {

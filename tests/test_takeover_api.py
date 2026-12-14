@@ -179,7 +179,8 @@ def test_streamed_start_reports_progress_and_terminal_result(tmp_path, monkeypat
         assert response.headers["content-type"] == "application/x-ndjson"
         assert [json.loads(line) for line in response.iter_lines()] == [
             {"stage": "display"}, {"error": 500} if fail else {
-                "ready": {**ready, "mode": "account", "provider": "claude", "login_email": email},
+                "ready": {**ready, "mode": "account", "provider": "claude",
+                          "account_type": "claude", "login_email": email},
             },
         ]
 

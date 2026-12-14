@@ -21,6 +21,7 @@ class ExportField:
 
 FIELDS: tuple[ExportField, ...] = (
     ExportField("email", "email", "邮箱"),
+    ExportField("account_type", "accountType", "账号类型"),
     ExportField("session_key", "sessionkey", "sessionKey", secret=True),
     ExportField("proxy", "proxy", "代理", secret=True),
     ExportField("mail_base_url", "mailUrl", "邮箱服务地址"),

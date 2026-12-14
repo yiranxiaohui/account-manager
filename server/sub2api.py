@@ -281,7 +281,8 @@ def register_sub2api_routes(app: FastAPI, state, *, require_auth) -> None:
             raise HTTPException(status_code=400, detail=str(exc)) from None
 
     def local_by_email() -> dict[str, dict]:
-        return {str(r["email"]).lower(): r for r in db.list_accounts(state.conn) if r.get("email")}
+        return {str(r["email"]).lower(): r for r in db.list_accounts(state.conn)
+                if r.get("email") and r["account_type"] == "claude"}
 
     async def read_import(request: Request) -> tuple[dict, list[dict], dict | None]:
         content = bytearray()

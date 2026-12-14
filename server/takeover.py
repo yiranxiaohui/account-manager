@@ -12,7 +12,6 @@ Selkies 只绑 localhost，不对外暴露端口，
 from __future__ import annotations
 
 import os
-import hashlib
 import shutil
 import subprocess
 import tempfile
@@ -21,14 +20,15 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from account_manager import console
+from server.account_identity import (
+    ACCOUNT_TYPES as BROWSER_PROVIDERS, PROFILE_DISCARD_MARKER, available_profiles, profile_path,
+)
 
 # Selkies 装在镜像的独立 venv 里（见 Dockerfile），可用该变量指定可执行文件。
 SELKIES_BIN_ENV = "ACCOUNT_MANAGER_SELKIES_BIN"
 # 与 server/window_fit.py 的 XVFB_MAX 保持一致：这是屏幕可调整的上限，
 # 启动后先经 RandR 缩到正常桌面，再启动浏览器；客户端仍可扩大到此上限。
 XVFB_SCREEN = "8192x4096x24"
-PROFILE_DISCARD_MARKER = ".discard-profile"
-BROWSER_PROVIDERS = ("claude", "chatgpt", "google")
 PROFILE_ONLY_PROVIDERS = BROWSER_PROVIDERS[1:]
 # Selkies 启动要加载 Python 依赖和编码器，慢机器上需要多等一会儿。
 SELKIES_READY_TIMEOUT_S = 30.0
@@ -179,6 +179,7 @@ class TakeoverManager:
         self._email = None
         self._started_at = None
         self._mode = None
+        self._account_type = "claude"
         self._proxy = ""
         self._login_email = ""
         self._saved_key = ""
@@ -201,7 +202,7 @@ class TakeoverManager:
 
     def status(self) -> dict:
         with self._lock:
-            return {
+            result = {
                 "running": self._active,
                 "email": self._email,
                 "started_at": self._started_at,
@@ -210,6 +211,9 @@ class TakeoverManager:
                    if self._mode in PROFILE_ONLY_PROVIDERS else {}),
                 "external_auth": self._external_auth,
             }
+            if self._active:
+                result["account_type"] = self._account_type
+            return result
 
     def external_auth_state(self, *, refresh: bool = True) -> dict | None:
         """当前是否停在 Duo / IdP 的验证页。面板轮询它来显示等待提示条。
@@ -284,10 +288,12 @@ class TakeoverManager:
                 "proxy": self._proxy,
                 "saved_key": self._saved_key,
                 "rejected_keys": set(self._rejected_keys),
+                "account_type": self._account_type,
             }
 
     def start(self, *, email, session_key, proxy="", idle_timeout_s=900,
-              mode="account", login_email="", on_stage=None, notify=None) -> dict:
+              mode="account", login_email="",
+              on_stage=None, notify=None) -> dict:
         report = on_stage or (lambda stage: None)
         with self._lock:
             if self._active:
@@ -359,6 +365,7 @@ class TakeoverManager:
             self._email = email or None
             self._started_at = self.now_fn()
             self._mode = mode
+            self._account_type = provider
             self._proxy = proxy or ""
             self._login_email = login_email or ""
             self._saved_key = session_key or ""
@@ -440,7 +447,7 @@ class TakeoverManager:
     def mark_saved(self, *, email: str, session_key: str) -> None:
         """记录已入库的 sk，并把会话归属切到对应账号（之后可「重新自动登录」）。"""
         with self._lock:
-            if not self._active:
+            if not self._active or self._account_type != "claude":
                 return
             if self._staged_profile and not self._profile_email:
                 self._profile_email = email
@@ -455,52 +462,36 @@ class TakeoverManager:
     def profile_path(self, email: str, *, provider="claude") -> Path | None:
         if self.profiles_dir is None:
             return None
-        key = hashlib.sha256(email.strip().lower().encode("utf-8")).hexdigest()
-        base = self.profiles_dir / provider if provider in PROFILE_ONLY_PROVIDERS else self.profiles_dir
-        return base / key
+        return profile_path(self.profiles_dir, email, provider)
 
     def available_profiles(self, email: str) -> list[str]:
-        return [provider for provider in BROWSER_PROVIDERS
-                if (path := self.profile_path(email, provider=provider)) and path.is_dir()
-                and not (path / PROFILE_DISCARD_MARKER).exists()]
+        return available_profiles(self.profiles_dir, email) if self.profiles_dir else []
 
-    def check_profiles_idle(self, emails) -> None:
+    def check_profiles_idle(self, emails, account_type: str = "claude") -> None:
         with self._lock:
             targets = {email.strip().lower() for email in emails}
             owners = {email.strip().lower() for email in (self._email, self._profile_email) if email}
-            if self._active and targets & owners:
+            if self._active and self._account_type == account_type and targets & owners:
                 raise TakeoverBusy("该账号正在接管，请先结束接管")
 
-    def delete_profile(self, email: str) -> None:
+    def delete_profile(self, email: str, provider: str = "claude") -> None:
         with self._lock:
-            self.check_profiles_idle([email])
-            for provider in BROWSER_PROVIDERS:
-                path = self.profile_path(email, provider=provider)
-                if path is not None and path.exists():
-                    shutil.rmtree(path)
+            self.check_profiles_idle([email], provider)
+            path = self.profile_path(email, provider=provider)
+            if path is not None and path.exists():
+                shutil.rmtree(path)
 
-    def rename_profile(self, old_email: str, new_email: str) -> None:
+    def rename_profile(self, old_email: str, new_email: str, provider: str = "claude") -> None:
         with self._lock:
-            self.check_profiles_idle([old_email, new_email])
-            moves = []
-            for provider in BROWSER_PROVIDERS:
-                old = self.profile_path(old_email, provider=provider)
-                new = self.profile_path(new_email, provider=provider)
-                if old is None or old == new:
-                    continue
-                if new.exists():
-                    raise FileExistsError("目标邮箱已有浏览器资料，不能覆盖")
-                if old.exists():
-                    moves.append((old, new))
-            moved = []
-            try:
-                for old, new in moves:
-                    old.rename(new)
-                    moved.append((old, new))
-            except OSError:
-                for old, new in reversed(moved):
-                    new.rename(old)
-                raise
+            self.check_profiles_idle([old_email, new_email], provider)
+            old = self.profile_path(old_email, provider=provider)
+            new = self.profile_path(new_email, provider=provider)
+            if old is None or old == new:
+                return
+            if new.exists():
+                raise FileExistsError("目标邮箱已有该类型的浏览器资料，不能覆盖")
+            if old.exists():
+                old.rename(new)
 
     def mark_rejected(self, session_key: str) -> None:
         """记下检测为失效的 sk，轮询时不再重复检测同一个值。"""
@@ -528,6 +519,7 @@ class TakeoverManager:
             self._email = None
             self._started_at = None
             self._mode = None
+            self._account_type = "claude"
             self._proxy = ""
             self._login_email = ""
             self._saved_key = ""
@@ -578,7 +570,10 @@ class TakeoverManager:
                 if (profile_dir / PROFILE_DISCARD_MARKER).exists():
                     shutil.rmtree(profile_dir)
                 elif self._staged_profile:
-                    target = self.profile_path(self._profile_email) if self._profile_email else None
+                    target = (
+                        self.profile_path(self._profile_email, provider=self._account_type)
+                        if self._profile_email else None
+                    )
                     if target and not target.exists():
                         profile_dir.rename(target)
                     else:

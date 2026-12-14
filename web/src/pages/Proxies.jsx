@@ -1,3 +1,4 @@
+import { accountKey, browserSites } from "@/lib/account";
 import { useEffect, useMemo, useState } from "react";
 import { m } from "motion/react";
 import { toast } from "sonner";
@@ -127,8 +128,8 @@ function UsageBadge({ count, accounts }) {
       <TooltipContent side="bottom" align="start" className="max-w-sm flex-col items-stretch gap-0.5 py-2">
         <span className="mb-0.5 font-medium">{count} 个账号使用该代理</span>
         {list.slice(0, USAGE_PREVIEW).map((a) => (
-          <span key={a.email} className="flex min-w-0 items-center gap-2">
-            <span className="truncate font-mono text-[11px]" title={a.display_name || undefined}>{a.email}</span>
+          <span key={accountKey(a)} className="flex min-w-0 items-center gap-2">
+            <span className="truncate font-mono text-[11px]" title={a.display_name || undefined}>{browserSites[a.account_type]} · {a.email}</span>
             {a.check_status && a.check_status !== "alive" ? (
               <span className="shrink-0 opacity-60">{LIVE_LABEL[a.check_status] || a.check_status}</span>
             ) : null}

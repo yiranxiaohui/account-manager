@@ -167,3 +167,61 @@ def test_migrate_adds_check_columns(tmp_path):
     conn2 = db.init_db(path)
     cols = {r[1] for r in conn2.execute("PRAGMA table_info(accounts)").fetchall()}
     assert "check_status" in cols and "checked_at" in cols
+
+
+def test_migrate_legacy_account_and_profiles_once(tmp_path):
+    import sqlite3
+    from server.account_identity import profile_path, PROFILE_DISCARD_MARKER
+
+    path = tmp_path / "old.db"
+    root = tmp_path / "browser-profiles"
+    with sqlite3.connect(path) as old:
+        old.executescript("""
+            CREATE TABLE accounts (email TEXT UNIQUE, browser_provider TEXT, session_key TEXT,
+              password TEXT, mail_key TEXT, proxy_id TEXT, access_token TEXT, display_name TEXT);
+            INSERT INTO accounts VALUES ('A@x.com','google','sk','pwd','mail','p','token','remark');
+            INSERT INTO accounts VALUES ('b@x.com','chatgpt',NULL,NULL,NULL,'p',NULL,'b');
+        """)
+    old.close()
+    chat = profile_path(root, "a@x.com", "chatgpt")
+    chat.mkdir(parents=True)
+    (chat / "state").write_text("saved")
+    discarded = profile_path(root, "b@x.com", "google")
+    discarded.mkdir(parents=True)
+    (discarded / PROFILE_DISCARD_MARKER).touch()
+    conn = db.init_db(path)
+    rows = db.list_accounts(conn)
+    assert len(rows) == 4
+    assert {r["account_type"] for r in rows if r["email"] == "A@x.com"} == set(db.ACCOUNT_TYPES)
+    assert db.get_account(conn, "b@x.com", "chatgpt")["display_name"] == "b"
+    primary = db.get_account(conn, "a@x.com")
+    assert (primary["session_key"], primary["access_token"], primary["mail_key"]) == ("sk", "token", "mail")
+    for kind in ("google", "chatgpt"):
+        other = db.get_account(conn, "a@x.com", kind)
+        assert other["proxy_id"] == "p"
+        assert not any(other[k] for k in ("session_key", "access_token", "mail_key", "password"))
+    conn.close()
+    reopened = db.init_db(path)
+    assert db.list_accounts(reopened) == rows
+    assert (chat / "state").read_text() == "saved"
+    assert reopened.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+
+
+def test_migration_conflict_preserves_original_table(tmp_path):
+    import sqlite3
+    import pytest
+
+    path = tmp_path / "old.db"
+    with sqlite3.connect(path) as old:
+        old.executescript("""
+            CREATE TABLE accounts (email TEXT UNIQUE);
+            INSERT INTO accounts VALUES ('a@x.com'), ('A@x.com');
+        """)
+    old.close()
+    with pytest.raises(sqlite3.IntegrityError):
+        db.init_db(path)
+    with sqlite3.connect(path) as original:
+        assert original.execute("SELECT * FROM accounts ORDER BY rowid").fetchall() == [
+            ("a@x.com",), ("A@x.com",),
+        ]
+        assert not original.execute("SELECT name FROM sqlite_master WHERE name='accounts_legacy'").fetchall()
