@@ -250,7 +250,8 @@ def test_first_page_has_normal_screen_and_can_resize_later(tmp_path, desktop):
     fitter = WindowFitter(desktop, interval=0.05).start()
     try:
         assert page.evaluate("[screen.width, screen.height]") == [1280, 900]
-        assert page.evaluate("[outerWidth, outerHeight]") == [1280, 900]
+        # Chrome 映射窗口时可能短暂少 1px，等异步 WindowFitter 完成首次调整。
+        page.wait_for_function("outerWidth === 1280 && outerHeight === 900", timeout=5000)
         conn = display.Display(desktop)
         try:
             limits = randr.get_screen_size_range(conn.screen().root)
