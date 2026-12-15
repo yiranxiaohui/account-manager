@@ -9,10 +9,11 @@ DIST = Path(__file__).resolve().parents[1] / "web" / "dist"
 
 
 @pytest.mark.skipif(not (DIST / "index.html").is_file(), reason="先在 web 下执行 bun run build")
-def test_reopened_sheet_stays_above_its_remounted_overlay(installed_chrome):
+@pytest.mark.parametrize("mobile", [False, True])
+def test_reopened_sheet_stays_above_its_remounted_overlay(installed_chrome, mobile):
     accounts = [
-        {"email": f"{name}@example.test", "account_type": "claude", "status": "success"}
-        for name in ("first", "second")
+        {"email": f"editor{i}@example.test", "account_type": "claude", "status": "success"}
+        for i in range(2)
     ]
 
     def serve(route):
@@ -31,7 +32,10 @@ def test_reopened_sheet_stays_above_its_remounted_overlay(installed_chrome):
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel="chrome")
         try:
-            page = browser.new_page()
+            page = browser.new_page(
+                viewport={"width": 390 if mobile else 1280, "height": 844},
+                is_mobile=mobile, has_touch=mobile,
+            )
             page.set_default_timeout(5000)
             page.route("**/*", serve)
             page.goto("https://panel.test/#/accounts")
@@ -41,7 +45,13 @@ def test_reopened_sheet_stays_above_its_remounted_overlay(installed_chrome):
             page.add_style_tag(
                 content='[data-slot="sheet-content"][data-state="closed"] {animation-play-state: paused}'
             )
-            page.get_by_text(accounts[0]["email"], exact=True).click()
+            actions = page.get_by_role("columnheader", name="操作")
+            expect(actions).to_have_css("position", "static" if mobile else "sticky")
+            first = page.get_by_text(accounts[0]["email"], exact=True)
+            if mobile:
+                first.tap()
+            else:
+                first.click()
             expect(overlay).to_be_visible()
             sheet.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
             page.keyboard.press("Escape")

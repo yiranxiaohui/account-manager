@@ -264,6 +264,7 @@ function SortHead({ label, sortKey, sort, onSort, className }) {
 
 const Dash = () => <span className="text-muted-foreground/50">—</span>;
 
+// 仅在表格足够宽时固定操作列，避免小屏上遮住邮箱编辑入口。
 // 表格行的悬停 / 选中底色写在 --row-bg 里；吸右的操作列用实底（bg-card）遮住横向滚动的内容，
 // 再叠一层同一变量的渐变，保证与整行底色一致
 const ROW_BG =
@@ -1454,7 +1455,7 @@ export default function Accounts({ attach, running, navigate }) {
             </EmptyContent>
           </Empty>
         ) : (
-          <Table>
+          <Table containerClassName="@container">
             <TableHeader className="bg-muted/30 text-xs [&_th]:font-medium [&_th]:text-muted-foreground">
               <TableRow className="hover:bg-transparent">
                 <TableHead className="w-10 pl-4">
@@ -1470,7 +1471,7 @@ export default function Accounts({ attach, running, navigate }) {
                 <SortHead label="额度" sortKey="usage" sort={sort} onSort={toggleSort} />
                 <SortHead label="存活检测" sortKey="check" sort={sort} onSort={toggleSort} />
                 <TableHead>代理</TableHead>
-                <TableHead className="sticky right-0 z-10 bg-card bg-linear-to-r from-muted/30 to-muted/30 pr-4 text-right">
+                <TableHead className="@xl:sticky right-0 z-10 bg-card bg-linear-to-r from-muted/30 to-muted/30 pr-4 text-right">
                   操作
                 </TableHead>
               </TableRow>
@@ -1544,7 +1545,7 @@ export default function Accounts({ attach, running, navigate }) {
                       {claude ? <LiveBadge status={a.check_status} checkedAt={a.checked_at} detail={a.check_detail} /> : <Dash />}
                     </TableCell>
                     <TableCell><ProxyBadge acct={a} proxyById={proxyById} /></TableCell>
-                    <TableCell className={cn("sticky right-0 z-10 pr-4", STICKY_BG)}>
+                    <TableCell className={cn("@xl:sticky right-0 z-10 pr-4", STICKY_BG)}>
                       <div className="flex items-center justify-end gap-0.5">
                         {claude && <>
                           <TipButton variant="ghost" size="icon-sm"
