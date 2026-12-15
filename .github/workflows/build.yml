@@ -26,6 +26,10 @@ jobs:
           chmod +x xray
           ./xray version
           echo "ACCOUNT_MANAGER_XRAY_BIN=$RUNNER_TEMP/xray" >> "$GITHUB_ENV"
+      - uses: oven-sh/setup-bun@v2
+      - name: Build the panel for Chrome tests
+        working-directory: web
+        run: bun install --frozen-lockfile && bun run build
       - run: node --test web/tests/*.test.js
       - run: uv run pytest -q
   build:

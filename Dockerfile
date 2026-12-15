@@ -1,8 +1,8 @@
 # 1) 前端
 FROM oven/bun:1 AS web
 WORKDIR /web
-COPY web/package.json ./
-RUN bun install
+COPY web/package.json web/bun.lock ./
+RUN bun install --frozen-lockfile
 COPY web/ ./
 RUN bun run build
 
