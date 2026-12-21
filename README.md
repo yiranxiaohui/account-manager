@@ -127,9 +127,11 @@ docker compose up -d
   接管提示条点击「重新自动登录」：系统会在当前接管浏览器里重新提交邮箱、收取并打开
   新的登录链接，成功后自动回写 sessionKey；如果账号确实被封则会明确报错且不会循环重试。
 
-这些设置改善的是浏览器资料的连续性和显示环境的一致性，不保证免于站点风控。无 GPU 的容器
-仍可能使用 SwiftShader 软件渲染；浏览器不会伪造显卡、Canvas 或硬件信息。出口 IP 信誉、地区变化
-及账号操作行为仍会影响站点判断。
+这些设置改善的是浏览器资料的连续性和显示环境的一致性，不保证免于站点风控。Xvfb 上的
+Chrome 走 Mesa 的 llvmpipe ANGLE 后端（`--use-angle=gl --ignore-gpu-blocklist`），WebGL 的
+UNMASKED_RENDERER 是普通无 GPU Linux 桌面的 `ANGLE (Mesa, llvmpipe ...)`，不再是带
+`SwiftShader Device (Subzero)` 的软渲染标志；仍不伪造显卡、Canvas 或硬件信息。出口 IP 信誉、
+地区变化及账号操作行为仍会影响站点判断。
 
 ### 外部验证（Duo / 学校 SSO）
 
@@ -467,7 +469,9 @@ WebRTC 使用 Chromium 的 `--webrtc-ip-handling-policy=disable_non_proxied_udp`
 
 镜像使用 Unifont 保留中文显示，不安装 Playwright 默认带入的文泉驿字体。
 字体、Linux UA 或 Emoji 样式本身不证明存在 IP 泄漏；第三方检测站的加权分数
-也不是 Claude 的官方风控结论。此修复不修改 UA、Canvas、WebGL 或 Emoji 输出。
+也不是 Claude 的官方风控结论。Xvfb 有头路径的 WebGL 通过 `--use-angle=gl
+--ignore-gpu-blocklist` 改用 Mesa llvmpipe 的 ANGLE 后端（见上）；其余不修改 UA、Canvas 或
+Emoji 输出。headless 档位（无 Xvfb）下这两个参数不起作用，仍是 SwiftShader。
 
 headless 档位按平台自动选，不用手动改代码：
 

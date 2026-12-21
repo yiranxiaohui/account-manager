@@ -342,6 +342,13 @@ def chromium_args(*, display: str | None, proxied: bool) -> list[str]:
         # 挂到指定 X 显示：强制 X11 后端并固定缩放，避免开发机上的 Wayland 会话
         # 把窗口开到真实桌面、或按宿主 DPI 缩放屏幕尺寸。
         args += ["--ozone-platform=x11", "--force-device-scale-factor=1"]
+        # 无 GPU 的容器默认走 SwiftShader 软渲染，WebGL 的 UNMASKED_RENDERER 会报
+        # 「ANGLE (Google, Vulkan ... SwiftShader Device (Subzero) ... SwiftShader driver)」，
+        # 是容器/无头环境的典型标志。改用镜像里已装的 Mesa llvmpipe ANGLE 后端，
+        # renderer 变成「ANGLE (Mesa, llvmpipe ...)」，与普通无 GPU 的 Linux 桌面 Chrome 一致。
+        # --ignore-gpu-blocklist 必须一起给，否则 Chrome 直接不给 WebGL 上下文。
+        # 只对 Xvfb 有头路径生效：headless 下这两个参数不起作用，Windows/macOS 有真 GPU。
+        args += ["--use-angle=gl", "--ignore-gpu-blocklist"]
     if proxied:
         # WebRTC 的 UDP 不走代理，会把服务器真实 IP 暴露给页面脚本。
         # Chrome 使用不带 force- 的开关；带 force- 的旧参数会被静默忽略。

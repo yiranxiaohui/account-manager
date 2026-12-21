@@ -142,6 +142,21 @@ def test_chromium_args_without_display_or_proxy():
     assert not any(a.startswith("--webrtc-ip-handling-policy") for a in args)
 
 
+def test_chromium_args_use_mesa_angle_for_xvfb_display():
+    """Xvfb 有头路径用 Mesa llvmpipe 的 ANGLE 后端，别让 WebGL 报 SwiftShader 软渲染。"""
+    args = browser.chromium_args(display=":150", proxied=True)
+    assert "--use-angle=gl" in args
+    assert "--ignore-gpu-blocklist" in args, "不给这个 Chrome 直接拿不到 WebGL 上下文"
+
+
+def test_chromium_args_angle_flags_only_with_display():
+    """这些参数只在 Xvfb 有头路径给：headless 下不起作用，桌面平台的 GPU 后端也不同。"""
+    for kwargs in ({"display": None, "proxied": False}, {"display": None, "proxied": True}):
+        args = browser.chromium_args(**kwargs)
+        assert "--use-angle=gl" not in args
+        assert "--ignore-gpu-blocklist" not in args
+
+
 def test_launch_chromium_passes_env_and_proxy(monkeypatch):
     """DISPLAY/TZ 走进程环境；Wayland 变量要去掉，否则开发机上会开到真实桌面。"""
     seen = {}
