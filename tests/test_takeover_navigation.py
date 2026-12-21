@@ -12,6 +12,8 @@ from server.takeover import TakeoverError, TakeoverManager
 
 @pytest.fixture
 def takeover(monkeypatch):
+    # 这里测试的是 Playwright 接管（原生模式见 test_native_chrome_takeover.py）。
+    monkeypatch.setenv("ACCOUNT_MANAGER_NATIVE_CHROME", "0")
     session = Mock()
     context = session.context
     context.pages = []

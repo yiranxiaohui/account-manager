@@ -83,7 +83,7 @@ def test_start_status_stop_sequence():
     assert info["email"] == "a@x.com"
     assert m.status() == {"running": True, "email": "a@x.com",
                           "started_at": "2026-07-30T00:00:00Z", "mode": "account", "account_type": "claude",
-                          "external_auth": None}
+                          "external_auth": None, "relogin_supported": True}
     xvfb, selkies = launcher.spawned
     # 先起虚拟屏，再让 Selkies 挂上去推流。
     assert xvfb.argv[:2] == ["Xvfb", ":100"]
@@ -561,3 +561,17 @@ def test_start_rolls_back_when_window_fitter_fails():
     assert browsers and browsers[0].closed
     assert all(p.terminated for p in launcher.spawned)
     assert m.status()["running"] is False
+
+
+def test_status_reports_relogin_unsupported_without_relogin_method():
+    class CloseOnlyBrowser:
+        def close(self):
+            pass
+
+    m = _mgr(browser_fn=lambda **k: CloseOnlyBrowser())
+    info = m.start(email="a@x.com", session_key="sk", idle_timeout_s=999)
+    try:
+        assert info["relogin_supported"] is False
+        assert m.status()["relogin_supported"] is False
+    finally:
+        m.stop()

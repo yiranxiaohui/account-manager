@@ -215,6 +215,7 @@ class TakeoverManager:
             }
             if self._active:
                 result["account_type"] = self._account_type
+                result["relogin_supported"] = callable(getattr(self._browser, "relogin", None))
                 if self._network:
                     result["routing"] = self._network.status()
             return result
@@ -395,6 +396,7 @@ class TakeoverManager:
             self._idle_timeout_s = float(idle_timeout_s)
             self._arm_idle_timer_locked()
             return {"email": email, "started_at": self._started_at,
+                    "relogin_supported": callable(getattr(self._browser, "relogin", None)),
                     **({"routing": self._network.status()} if self._network else {})}
 
     def _arm_idle_timer_locked(self) -> None:

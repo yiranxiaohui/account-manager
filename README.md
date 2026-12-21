@@ -103,6 +103,13 @@ docker compose up -d
   网页不会因画面尚未连接而读到 `8192×4096` 的初始化尺寸；后续仍可扩大到 Xvfb 的原有上限。
 - **Chrome 资料**按邮箱和网站隔离。手动登录和列表接管共用同一份资料，保留持久 Cookie、
   Local Storage、IndexedDB 等。网站仍可能让登录过期或要求重新验证。
+- **Claude 使用原生 Chrome**：Linux 上 Claude 的接管和手动登录默认直接用 Google Chrome Stable
+  启动，不带 Playwright 启动参数、CDP 调试端口或 Blink 自动化开关；代理路由、出口时区、
+  WebRTC 防泄漏和窗口适配不变。sessionKey 通过资料目录里的 Cookies 数据库同步和提取。原生模式
+  不预填邮箱，也不支持「重新自动登录」、外部验证提示条或面板代填验证码，请在接管画面手动完成。
+  Chrome 把 Cookie 刷到磁盘可能需要约 30 秒，登录后提取 sessionKey 可能稍晚出现。
+  设置环境变量 `ACCOUNT_MANAGER_NATIVE_CHROME=0` 可回退到 Playwright 接管；ChatGPT 和 Google
+  接管、Codex 用量读取以及非 Linux 环境仍使用 Playwright 路径。
 - 如果账号只有一份已登记且可用的普通 Chrome 资料，接管时会直接打开它，避免上次使用访客模式后
   停在用户选择页。有多份普通资料时沿用 Chrome 的选择。Chrome 启动超过 30 秒会提示检查资料
   占用或用户选择，并释放接管资源。网页导航仍单独等待最多 45 秒。
@@ -126,9 +133,10 @@ docker compose up -d
 - 接管会话用独立的虚拟屏，与注册流程（`:110` 起）并行、互不影响。
 - 普通接管和手动登录均允许页面访问超时或连接失败：浏览器与接管画面会保留，
   可在接管画面里手动刷新或访问其他页面。
-- sessionKey 是会话级凭证，换环境或过期会失效。接管画面落回登录页时，可在账号页的
-  接管提示条点击「重新自动登录」：系统会在当前接管浏览器里重新提交邮箱、收取并打开
-  新的登录链接，成功后自动回写 sessionKey；如果账号确实被封则会明确报错且不会循环重试。
+- sessionKey 是会话级凭证，换环境或过期会失效。Playwright 接管模式（ChatGPT/Google、非 Linux
+  或 `ACCOUNT_MANAGER_NATIVE_CHROME=0` 的 Claude）落回登录页时，可在账号页的接管提示条点击
+  「重新自动登录」：系统会在当前接管浏览器里重新提交邮箱、收取并打开新的登录链接，成功后自动
+  回写 sessionKey；如果账号确实被封则会明确报错且不会循环重试。原生 Chrome 模式不显示该按钮。
 
 这些设置改善的是浏览器资料的连续性和显示环境的一致性，不保证免于站点风控。Xvfb 上的
 Chrome 走 Mesa 的 llvmpipe ANGLE 后端（`--use-angle=gl --ignore-gpu-blocklist`），WebGL 的
@@ -139,8 +147,10 @@ UNMASKED_RENDERER 是普通无 GPU Linux 桌面的 `ANGLE (Mesa, llvmpipe ...)`�
 ### 外部验证（Duo / 学校 SSO）
 
 学校或企业邮箱把登录交给第三方身份验证（WorkOS → 学校 IdP → Cisco Duo 等）时，拿到登录
-链接之后仍需要人在设备上确认一次。系统只做「识别 + 等人 + 代填」，**第二个因素始终在账号
-主人自己的手机上完成**：不生成验证码、不自动批准推送、不缓存任何验证材料。
+链接之后仍需要人在设备上确认一次。下列识别、提示和代填仅适用于 Playwright 接管路径；原生
+Chrome 接管没有调试通道，无法读取页面文字，请直接在接管画面里完成验证。系统只做「识别 +
+等人 + 代填」，**第二个因素始终在账号主人自己的手机上完成**：不生成验证码、不自动批准推送、
+不缓存任何验证材料。
 
 - **提前停下而不是白等**：识别到 `duosecurity.com`、`workos.com`、`login.microsoftonline.com`、
   Okta、Shibboleth、CAS 等验证页（以及 claude.ai 自己的 `?sso=` 中转页）时，立即停止后面的
@@ -459,12 +469,14 @@ uv run main.py --login-timeout 0
 
 ## 已知的坑
 
-**注册与接管使用正式版 Google Chrome Stable（Playwright `channel="chrome"`）。**
+**注册与接管使用正式版 Google Chrome Stable**
+（Playwright `channel="chrome"`；Claude 原生接管直接执行 Chrome 二进制）。
 Docker 镜像安装 Google 官方的稳定版软件包，不再包含 Chrome for Testing；浏览器版本
 固定在发布镜像内，运行期间不会自动更新。CLI 也可直接使用系统中已安装的 Chrome Stable。
 手动登录与列表接管均使用持久化的 Chrome 资料。
-启动时去掉了 `--enable-automation`（否则 `navigator.webdriver=true`）和 Blink 自动化特征，
-配了代理时浏览器时区按代理出口 IP 对齐，并禁止 WebRTC 走代理以外的 UDP（防真实 IP 泄漏）。
+Playwright 接管启动时去掉了 `--enable-automation`（否则 `navigator.webdriver=true`）和 Blink
+自动化特征；原生 Chrome 不带调试端口和自动化开关，`navigator.webdriver` 原生为 `false`。
+两种模式配了代理时浏览器时区都按代理出口 IP 对齐，并禁止 WebRTC 走代理以外的 UDP（防真实 IP 泄漏）。
 WebRTC 使用 Chromium 的 `--webrtc-ip-handling-policy=disable_non_proxied_udp`；
 旧的 `--force-webrtc-ip-handling-policy` 会被当前版本忽略。真实浏览器回归测试使用
 本地 STUN 验证注册、手动接管与已有账号资料三种路径，代理不可用时也不得回退到直连 UDP。

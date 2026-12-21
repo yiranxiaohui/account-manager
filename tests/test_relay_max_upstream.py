@@ -55,6 +55,7 @@ def test_takeover_max_upstream_default_and_env(monkeypatch):
 
 def test_takeover_browser_uses_wide_relay_and_display(monkeypatch):
     """接管浏览器：放宽的中继闸门、挂到接管虚拟屏、有头模式。"""
+    monkeypatch.setenv("ACCOUNT_MANAGER_NATIVE_CHROME", "0")
     seen = {}
 
     class Session:
@@ -112,6 +113,7 @@ def test_takeover_browser_uses_wide_relay_and_display(monkeypatch):
 
 
 def test_manual_takeover_does_not_wait_for_domcontentloaded(monkeypatch):
+    monkeypatch.setenv("ACCOUNT_MANAGER_NATIVE_CHROME", "0")
     seen = {}
 
     class Session:

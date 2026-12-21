@@ -5,18 +5,27 @@
 from __future__ import annotations
 
 import os
+import shutil
+import signal
 import socket
+import subprocess
+import sys
+import tempfile
 import threading
 import time
+from pathlib import Path
 
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
+from account_manager import chrome_cookies
 from account_manager.anymail import AnyMailClient
 from account_manager.browser import (
     BROWSER_INSTALL_HINT,
+    CHROMIUM_WINDOW,
     TAKEOVER_DENY_HOSTS,
     URL as LOGIN_URL,
+    _prepare_chrome_profile,
     browser_proxy_pool_limits,
     build_proxy_options,
     extract_session_key,
@@ -41,6 +50,7 @@ from account_manager.external_auth import (
 )
 from account_manager.flow import _split_login_timeout
 from account_manager.mailbox import utc_now_iso
+from server.account_identity import PROFILE_DISCARD_MARKER
 from server.codex_browser import DASHBOARD, read_dashboard
 from account_manager.notify import send_async
 
@@ -57,6 +67,12 @@ PERSISTENT_BROWSER_URLS = {
     "chatgpt": "https://chatgpt.com/",
     "google": "https://accounts.google.com/",
 }
+CLAUDE_HOME = "https://claude.ai"
+
+# 原生 Chrome 接管默认在 Linux 上启用；设置为 0/false/no/off 回退到 Playwright。
+NATIVE_CHROME_ENV = "ACCOUNT_MANAGER_NATIVE_CHROME"
+NATIVE_CHROME_LAUNCH_WAIT_S = 0.8
+NATIVE_CHROME_COOKIE_WAIT_S = 5.0
 
 
 # 只限制 Chrome 创建上下文的等待时间，页面导航和人工操作单独计时。
@@ -407,10 +423,322 @@ def _sync_session_key(context, session_key: str) -> None:
         }])
 
 
-def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = ":100",
-                          router_url: str = "",
-                          login_email: str = "", profile_dir=None, on_stage=None,
-                          notify: dict | None = None, provider: str = "claude", codex_dashboard=False):
+def native_chrome_enabled(provider: str = "claude") -> bool:
+    """Claude 的接管在 Linux 上用原生 Chrome；其它站点保留原 Playwright 路径。"""
+    if provider != "claude" or not sys.platform.startswith("linux"):
+        return False
+    return os.environ.get(NATIVE_CHROME_ENV, "1").strip().lower() not in {
+        "0", "false", "no", "off",
+    }
+
+
+def find_chrome_binary() -> str:
+    override = os.environ.get("ACCOUNT_MANAGER_CHROME_BIN", "").strip()
+    candidates = [override] if override else []
+    for name in ("google-chrome", "google-chrome-stable"):
+        path = shutil.which(name)
+        if path:
+            candidates.append(path)
+    candidates += ["/opt/google/chrome/google-chrome", "/opt/google/chrome/chrome"]
+    for candidate in dict.fromkeys(candidates):
+        if candidate and Path(candidate).is_file():
+            return candidate
+    raise RuntimeError(BROWSER_INSTALL_HINT)
+
+
+def native_chrome_args(*, profile_dir, profile_directory: str | None = None,
+                       proxy_server: str | None = None, url: str = "about:blank",
+                       headless: bool = False) -> list[str]:
+    """原生 Google Chrome 的最小启动参数：不包含 Playwright/CDP 自动化开关。"""
+    width, height = CHROMIUM_WINDOW
+    args = [
+        f"--user-data-dir={profile_dir}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-search-engine-choice-screen",
+        "--no-service-autorun",
+        # 让 Linux Cookie 数据库使用固定密钥的 v10 格式，原生模式才能在外部读写。
+        "--password-store=basic",
+        f"--window-size={width},{height}",
+        "--disable-dev-shm-usage",
+        "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+    ]
+    if not headless:
+        args += [
+            "--ozone-platform=x11",
+            "--force-device-scale-factor=1",
+            # 无 GPU 的容器改用 Mesa llvmpipe，与普通 Linux 桌面一致（见 browser.py）。
+            "--use-angle=gl",
+            "--ignore-gpu-blocklist",
+        ]
+    if os.geteuid() == 0:
+        args.append("--no-sandbox")
+    if profile_directory:
+        args.append(f"--profile-directory={profile_directory}")
+    if proxy_server:
+        args.append(f"--proxy-server={proxy_server}")
+        args.append("--proxy-bypass-list=<-loopback>")
+    if headless:
+        args.append("--headless=new")
+    args.append(url)
+    return args
+
+
+class NativeChromeSession:
+    """直接通过 subprocess 启动的 Google Chrome，不带任何远程调试端口。"""
+
+    def __init__(self, process: subprocess.Popen, *, binary: str, args: list[str],
+                 profile_dir: Path, profile_directory: str | None):
+        self.process = process
+        self.binary = binary
+        self.args = args
+        self.profile_dir = profile_dir
+        self.profile_directory = profile_directory
+        self._closed = False
+
+    @property
+    def running(self) -> bool:
+        return not self._closed and self.process.poll() is None
+
+    @staticmethod
+    def _group_alive(pgid: int) -> bool:
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        proc = self.process
+        pgid = proc.pid
+        # 只给主进程发 SIGTERM：Chromium 会正常收尾、退出并刷新 Cookie 数据库；
+        # 直接给整个进程组发 SIGTERM 反而会让主进程卡住约 5 秒。
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    try:
+                        proc.kill()
+                    except Exception:  # noqa: BLE001
+                        pass
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+        # 主进程退出后等待子进程收尾；仍占着资料/临时目录的残留进程再强杀。
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and self._group_alive(pgid):
+            time.sleep(0.05)
+        if self._group_alive(pgid):
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+def launch_native_chromium(*, display: str, profile_dir, profile_directory: str | None = None,
+                           proxy_server: str | None = None, timezone: str | None = None,
+                           url: str = "about:blank", headless: bool = False) -> NativeChromeSession:
+    binary = find_chrome_binary()
+    profile_dir = Path(profile_dir)
+    args = native_chrome_args(
+        profile_dir=profile_dir, profile_directory=profile_directory,
+        proxy_server=proxy_server, url=url, headless=headless,
+    )
+    env = dict(os.environ)
+    env.update(LANG="en_US.UTF-8", LANGUAGE="en_US:en")
+    if display and not headless:
+        env["DISPLAY"] = display
+        env.pop("WAYLAND_DISPLAY", None)
+    if timezone:
+        env["TZ"] = timezone
+    try:
+        proc = subprocess.Popen(
+            [binary, *args], env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise RuntimeError(
+            f"启动原生 Google Chrome 失败（{exc}）。{BROWSER_INSTALL_HINT}"
+        ) from exc
+    deadline = time.monotonic() + NATIVE_CHROME_LAUNCH_WAIT_S
+    while time.monotonic() < deadline:
+        code = proc.poll()
+        if code is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+            raise RuntimeError(
+                f"启动原生 Google Chrome 失败（进程已退出，代码 {code}）。"
+                "请检查该账号的浏览器资料是否被占用或需要选择用户。"
+            )
+        time.sleep(0.05)
+    log(f"已启动原生 Google Chrome（headless={headless}）")
+    return NativeChromeSession(proc, binary=binary, args=args,
+                               profile_dir=profile_dir, profile_directory=profile_directory)
+
+
+class NativeChromeHandle:
+    """原生 Chrome 接管会话句柄；Cookie/sessionKey 通过资料数据库读写。"""
+
+    def __init__(self, session: NativeChromeSession, *, profile_dir, profile_directory: str | None,
+                 relay=None, notify: dict | None = None, temporary_profile: str | None = None,
+                 expected_session_key: str = ""):
+        self._session = session
+        self._relay = relay
+        self._profile_dir = Path(profile_dir)
+        self._profile_directory = profile_directory or "Default"
+        self._notify = notify or {}
+        self._temporary_profile = temporary_profile
+        self._expected_session_key = expected_session_key
+        self._closed = False
+        self._cookie_error_logged = False
+
+    def session_key(self) -> str:
+        """读取当前 Chrome 资料里的 Claude sessionKey Cookie（无则空串）。"""
+        if self._closed:
+            return ""
+        try:
+            return chrome_cookies.read_session_key(self._profile_dir, self._profile_directory) or ""
+        except chrome_cookies.CookieStoreError as exc:
+            if not self._cookie_error_logged:
+                self._cookie_error_logged = True
+                log(f"读取原生 Chrome Cookie 失败：{exc}")
+            return ""
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._session.close()
+            # Chrome 退出时才必定把 Cookie 刷新到磁盘；此时再核对一次账号是否被切换，
+            # 避免关窗后才发现资料里混入了另一个账号的 sessionKey。
+            if self._expected_session_key and not self._temporary_profile:
+                try:
+                    final_key = chrome_cookies.read_session_key(
+                        self._profile_dir, self._profile_directory,
+                    )
+                except chrome_cookies.CookieStoreError:
+                    final_key = ""
+                if final_key and final_key != self._expected_session_key:
+                    (self._profile_dir / PROFILE_DISCARD_MARKER).touch(mode=0o600)
+        finally:
+            if self._relay is not None:
+                self._relay.stop()
+            if self._temporary_profile:
+                shutil.rmtree(self._temporary_profile, ignore_errors=True)
+
+
+def _open_native_takeover_browser(*, session_key: str, proxy: str = "", display: str = ":100",
+                                  router_url: str = "", login_email: str = "",
+                                  profile_dir=None, on_stage=None, notify: dict | None = None,
+                                  provider: str = "claude", codex_dashboard=False):
+    report = on_stage or (lambda stage: None)
+    max_upstream = takeover_max_upstream()
+    if router_url:
+        proxy_options, relay = {"server": router_url}, None
+        timezone = lookup_timezone(router_url) if proxy else None
+    else:
+        report("network")
+        proxy_options, relay, timezone = build_proxy_options(
+            proxy or None, max_upstream=max_upstream,
+            deny_hosts=TAKEOVER_DENY_HOSTS,
+        )
+    if proxy_options and (proxy_options.get("username") or proxy_options.get("password")):
+        if relay is not None:
+            relay.stop()
+        raise RuntimeError("原生 Chrome 接管不支持在启动参数中携带代理认证；请使用接管路由或免认证代理。")
+    proxy_server = proxy_options.get("server") if proxy_options else None
+    pool_limits = browser_proxy_pool_limits(max_upstream)
+    if relay is not None and max_upstream < MIN_SAFE_TAKEOVER_MAX_UPSTREAM:
+        log(
+            f"TAKEOVER_MAX_UPSTREAM={max_upstream} 低于 {MIN_SAFE_TAKEOVER_MAX_UPSTREAM}："
+            f"浏览器连接池至少 {pool_limits[0]} 条，空闲长连接仍可能占满中继槽位。"
+        )
+    temporary_profile = None
+    if profile_dir is None:
+        temporary_profile = tempfile.mkdtemp(prefix="account-manager-native-")
+        profile_path = Path(temporary_profile)
+    else:
+        profile_path = Path(profile_dir)
+    try:
+        profile_path.mkdir(parents=True, mode=0o700, exist_ok=True)
+        profile_path.chmod(0o700)
+        report("browser")
+        directory = _prepare_chrome_profile(profile_path, pool_limits)
+        if session_key and not chrome_cookies.cookie_db_ready(profile_path, directory):
+            init = launch_native_chromium(
+                display=display, profile_dir=profile_path, profile_directory=directory,
+                proxy_server=proxy_server, timezone=timezone, url="about:blank",
+                headless=True,
+            )
+            try:
+                deadline = time.monotonic() + NATIVE_CHROME_COOKIE_WAIT_S
+                while (time.monotonic() < deadline
+                       and not chrome_cookies.cookie_db_ready(profile_path, directory)):
+                    if not init.running:
+                        break
+                    time.sleep(0.05)
+            finally:
+                init.close()
+            directory = _prepare_chrome_profile(profile_path, pool_limits)
+            if not chrome_cookies.cookie_db_ready(profile_path, directory):
+                raise chrome_cookies.CookieStoreError("Chrome 未能创建 Cookie 数据库")
+        if session_key:
+            chrome_cookies.sync_session_key(profile_path, directory, session_key)
+        existing_key = ""
+        if chrome_cookies.cookie_db_ready(profile_path, directory):
+            existing_key = chrome_cookies.read_session_key(profile_path, directory)
+        logged_in = bool(session_key or existing_key)
+        url = CLAUDE_HOME if logged_in else LOGIN_URL
+        session = launch_native_chromium(
+            display=display, profile_dir=profile_path, profile_directory=directory,
+            proxy_server=proxy_server, timezone=timezone, url=url, headless=False,
+        )
+    except Exception as exc:
+        if relay is not None:
+            relay.stop()
+        if temporary_profile:
+            shutil.rmtree(temporary_profile, ignore_errors=True)
+        if isinstance(exc, RuntimeError):
+            raise
+        raise RuntimeError(f"打开原生 Chrome 接管失败（{exc}）。") from exc
+    report("session")
+    report("page")
+    if url == LOGIN_URL and login_email:
+        log(f"原生 Chrome 已打开登录页，请在接管画面输入邮箱：{login_email}")
+    return NativeChromeHandle(
+        session, profile_dir=profile_path, profile_directory=directory,
+        relay=relay, notify=notify, temporary_profile=temporary_profile,
+        expected_session_key=session_key,
+    )
+
+
+def _open_playwright_takeover_browser(*, session_key: str, proxy: str = "", display: str = ":100",
+                                      router_url: str = "",
+                                      login_email: str = "", profile_dir=None, on_stage=None,
+                                      notify: dict | None = None, provider: str = "claude",
+                                      codex_dashboard=False):
     """在指定 X display 上打开账号的 Chrome 资料，返回带 .close() 的句柄。
 
     有 Claude 凭据时按需同步，已有持久登录状态时直接打开首页。
@@ -467,7 +795,7 @@ def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = "
             if session_key:
                 _sync_session_key(context, session_key)
             logged_in = session_key or (profile_dir and extract_session_key(page))
-            url = "https://claude.ai" if logged_in else LOGIN_URL
+            url = CLAUDE_HOME if logged_in else LOGIN_URL
         report("page")
         if not _open_takeover_page(page, url):
             report("page_unavailable")
@@ -479,3 +807,20 @@ def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = "
             relay.stop()
         raise RuntimeError(f"打开接管页面失败（{exc}）。") from exc
     return _BrowserHandle(session, relay, page, notify=notify)
+
+
+def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = ":100",
+                          router_url: str = "",
+                          login_email: str = "", profile_dir=None, on_stage=None,
+                          notify: dict | None = None, provider: str = "claude", codex_dashboard=False):
+    if native_chrome_enabled(provider):
+        return _open_native_takeover_browser(
+            session_key=session_key, proxy=proxy, display=display, router_url=router_url,
+            login_email=login_email, profile_dir=profile_dir, on_stage=on_stage,
+            notify=notify, provider=provider, codex_dashboard=codex_dashboard,
+        )
+    return _open_playwright_takeover_browser(
+        session_key=session_key, proxy=proxy, display=display, router_url=router_url,
+        login_email=login_email, profile_dir=profile_dir, on_stage=on_stage,
+        notify=notify, provider=provider, codex_dashboard=codex_dashboard,
+    )

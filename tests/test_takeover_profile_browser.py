@@ -215,6 +215,7 @@ def test_browser_storage_survives_restart_without_crossing_profiles(tmp_path, de
 
 @pytest.mark.parametrize("domain", [".claude.ai", "claude.ai"])
 def test_takeover_reopen_preserves_login_cookie_attributes(tmp_path, desktop, monkeypatch, domain):
+    monkeypatch.setenv("ACCOUNT_MANAGER_NATIVE_CHROME", "0")
     profile = tmp_path / "profile"
     first, page = open_local_page(profile, desktop)
     try:
@@ -282,6 +283,8 @@ def test_takeover_reopen_preserves_login_cookie_attributes(tmp_path, desktop, mo
     ("chatgpt", "https://chatgpt.com/"),
 ])
 def test_manual_profile_reopens_without_a_database_key(tmp_path, desktop, monkeypatch, provider, home):
+    monkeypatch.setenv("ACCOUNT_MANAGER_NATIVE_CHROME", "0")
+
     def offline_launch(**kwargs):
         session = browser.launch_chromium(**kwargs)
         session.context.route("**/*", lambda route: route.fulfill(

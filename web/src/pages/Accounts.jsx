@@ -1327,7 +1327,7 @@ export default function Accounts({ attach, running, navigate }) {
                     {capturing ? <Spinner /> : <ScanSearch />}
                     {capturing ? "提取中…" : "提取 sk"}
                   </Button>}
-                  {claudeActive && takeover.email && (
+                  {claudeActive && takeover.email && takeover.relogin_supported !== false && (
                     <Button variant="outline" size="sm" onClick={reloginTakeover} disabled={relogging || capturing}>
                       {relogging ? <Spinner /> : <RotateCcw />}
                       {relogging ? "重新登录中…" : "重新自动登录"}
