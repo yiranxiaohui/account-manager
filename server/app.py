@@ -34,6 +34,7 @@ from server.config_store import CONFIG_LOCK, save_config, to_dict
 from server.deps import AppState, default_now
 from server.runner import RunnerBusy
 from server.takeover import PROFILE_ONLY_PROVIDERS, TakeoverBusy, TakeoverError
+from server.takeover_browser import BrowserLaunchTimeout
 from server.android import AndroidBusy, AndroidError
 from server.android_sdk import InstallError as AndroidInstallError
 from server.proxy_subscriptions import ProxySubscriptionError
@@ -65,7 +66,7 @@ async def _takeover_start_events(start):
             info = start(on_stage=lambda stage: send({"stage": stage}))
         except HTTPException as exc:
             event = {"error": exc.status_code}
-            if exc.status_code in (409, 422):
+            if exc.status_code in (409, 422, 504):
                 event["detail"] = exc.detail
             send(event)
         else:
@@ -1012,6 +1013,8 @@ def create_app(*, data_dir, config_path, now_fn=None) -> FastAPI:
             except Exception as exc:  # noqa: BLE001
                 if isinstance(exc.__cause__, RoutingError):
                     raise HTTPException(status_code=422, detail=str(exc.__cause__)) from None
+                if isinstance(exc.__cause__, BrowserLaunchTimeout):
+                    raise HTTPException(status_code=504, detail=str(exc.__cause__)) from None
                 raise HTTPException(status_code=500, detail=f"启动接管失败：{exc}")
 
         if "application/x-ndjson" in request.headers.get("accept", ""):

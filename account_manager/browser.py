@@ -379,10 +379,40 @@ def browser_proxy_pool_limits(relay_slots: int) -> tuple[int, int]:
     return normal, websocket
 
 
-def _write_proxy_pool_prefs(profile_dir: str, limits: tuple[int, int]) -> None:
-    normal, websocket = limits
-    path = Path(profile_dir) / "Local State"
+def _single_profile_directory(profile_dir: Path, state: dict) -> str | None:
+    """仅指定 Chrome 已登记、磁盘上存在的唯一普通资料，避免上次使用访客后停在选择器。"""
+    profile = state.get("profile")
+    cache = profile.get("info_cache") if isinstance(profile, dict) else None
+    if not isinstance(cache, dict):
+        return None
+    names = cache.keys() - {"Guest Profile", "System Profile"}
+    if len(names) != 1:
+        return None
+    name = next(iter(names))
+    if not re.fullmatch(r"Default|Profile [0-9]+", name):
+        return None
+    info = cache[name]
+    if not isinstance(info, dict) or any(info.get(key) for key in (
+        "is_ephemeral", "is_omitted", "force_signin_profile_locked",
+    )):
+        return None
+    directory = profile_dir / name
+    if directory.is_symlink() or not directory.is_dir():
+        return None
+    return name
+
+
+def _prepare_chrome_profile(profile_dir: Path, limits: tuple[int, int] | None) -> str | None:
+    """共用一次 Local State 读取，按需配置连接池并选择普通资料。"""
+    path = profile_dir / "Local State"
     state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    if limits is not None:
+        _write_proxy_pool_prefs(path, state, limits)
+    return _single_profile_directory(profile_dir, state)
+
+
+def _write_proxy_pool_prefs(path: Path, state: dict, limits: tuple[int, int]) -> None:
+    normal, websocket = limits
     # 持久 profile 里还存着浏览器标识、加密信息和用户设置，只合并连接池配置。
     state.setdefault("net", {}).update({
         "max_connections_per_proxy": normal,
@@ -390,7 +420,7 @@ def _write_proxy_pool_prefs(profile_dir: str, limits: tuple[int, int]) -> None:
         # 新版 Chromium 会给代理连接池随机追加容量，关掉以免越过中继槽位。
         "allow_socket_pool_size_randomization_for_proxies": False,
     })
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=profile_dir,
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                                      prefix=".local-state-", delete=False) as f:
         pending = Path(f.name)
         try:
@@ -433,7 +463,8 @@ class ChromiumSession:
 def launch_chromium(*, headless: bool, proxy: dict | None = None,
                     display: str | None = None, timezone: str | None = None,
                     proxy_pool_limits: tuple[int, int] | None = None,
-                    profile_dir: str | Path | None = None) -> ChromiumSession:
+                    profile_dir: str | Path | None = None,
+                    timeout_ms: int | None = None) -> ChromiumSession:
     """启动安装在系统中的正式版 Google Chrome Stable（channel=chrome）。
 
     proxy_pool_limits 为 (普通, WebSocket) 每代理连接上限：Chromium 只从 profile 的
@@ -461,6 +492,8 @@ def launch_chromium(*, headless: bool, proxy: dict | None = None,
         }
         if proxy is not None:
             options["proxy"] = proxy
+        if timeout_ms is not None:
+            options["timeout"] = timeout_ms
         if proxy_pool_limits is None and profile_dir is None:
             return ChromiumSession(playwright, playwright.chromium.launch(**options))
         if profile_dir is None:
@@ -470,8 +503,9 @@ def launch_chromium(*, headless: bool, proxy: dict | None = None,
             profile_dir = Path(profile_dir)
             profile_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
             profile_dir.chmod(0o700)
-        if proxy_pool_limits is not None:
-            _write_proxy_pool_prefs(str(profile_dir), proxy_pool_limits)
+        directory = _prepare_chrome_profile(Path(profile_dir), proxy_pool_limits)
+        if directory:
+            options["args"].append(f"--profile-directory={directory}")
         context = playwright.chromium.launch_persistent_context(
             str(profile_dir), **options, **CONTEXT_OPTIONS,
         )

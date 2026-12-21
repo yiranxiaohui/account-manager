@@ -185,6 +185,30 @@ def test_streamed_start_reports_progress_and_terminal_result(tmp_path, monkeypat
         ]
 
 
+def test_launch_timeout_reaches_stream_and_manual_login(tmp_path, monkeypatch):
+    from server.takeover import TakeoverError
+    from server.takeover_browser import BrowserLaunchTimeout
+
+    save_config(tmp_path / "config.yaml", {"panel_password": "pw"})
+    email = "a@x.com"
+    _seed_account(tmp_path, email)
+    app = _client(tmp_path, monkeypatch)
+    c = TestClient(app)
+    _login(c)
+    detail = "Google Chrome 启动超时（30 秒）。"
+
+    def start(**kwargs):
+        raise TakeoverError("private diagnostics") from BrowserLaunchTimeout(detail)
+
+    monkeypatch.setattr(app.state.cr.takeover, "start", start)
+    response = c.post("/api/takeover/start", json={"email": email},
+                      headers={"Accept": "application/x-ndjson"})
+    assert [json.loads(line) for line in response.iter_lines()] == [{"error": 504, "detail": detail}]
+    response = c.post("/api/takeover/manual", json={"email": email})
+    assert response.status_code == 504
+    assert response.json() == {"detail": detail}
+
+
 def test_takeover_relogin_uses_account_mail_key_and_updates_session(tmp_path, monkeypatch):
     save_config(tmp_path / "config.yaml", {"panel_password": "pw"})
     _seed_account(

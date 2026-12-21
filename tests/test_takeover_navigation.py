@@ -61,6 +61,30 @@ def test_account_start_reports_stages_in_execution_order(takeover, page_timeout)
     assert stages == expected + ["window"]
 
 
+def test_launch_timeout_releases_resources_and_allows_retry(takeover, monkeypatch, tmp_path):
+    takeover.manager.profiles_dir = tmp_path
+    profile = takeover.manager.profile_path("a@example.com")
+    profile.mkdir()
+    marker = profile / "existing-data"
+    marker.write_text("saved")
+    launch = Mock(side_effect=[PlaywrightTimeoutError("private browser diagnostics"), takeover.session])
+    monkeypatch.setattr(takeover_browser, "launch_chromium", launch)
+    stages = []
+    with pytest.raises(TakeoverError, match="Chrome 启动超时（30 秒）") as error:
+        takeover.manager.start(email="a@example.com", session_key="sk-test", on_stage=stages.append)
+    assert "private browser diagnostics" not in str(error.value)
+    assert isinstance(error.value.__cause__, takeover_browser.BrowserLaunchTimeout)
+    assert launch.call_args.kwargs["timeout_ms"] == 30_000
+    assert stages[-1] == "browser"
+    assert takeover.manager.status()["running"] is False
+    takeover.relay.stop.assert_called_once()
+    assert takeover.launcher.spawn.return_value.terminate.call_count == 2
+    assert marker.read_text() == "saved"
+    takeover.manager.start(email="a@example.com", session_key="sk-test")
+    assert takeover.manager.status()["running"] is True
+    assert takeover.page.goto.call_args.kwargs["timeout"] == 45_000
+
+
 @pytest.mark.parametrize("mode", ["account", "manual"])
 @pytest.mark.parametrize("error_type,message", [
     (PlaywrightTimeoutError, "Page.goto: Timeout 45000ms exceeded."),

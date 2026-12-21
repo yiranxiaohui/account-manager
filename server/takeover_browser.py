@@ -10,6 +10,7 @@ import threading
 import time
 
 from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from account_manager.anymail import AnyMailClient
 from account_manager.browser import (
@@ -56,6 +57,14 @@ PERSISTENT_BROWSER_URLS = {
     "chatgpt": "https://chatgpt.com/",
     "google": "https://accounts.google.com/",
 }
+
+
+# 只限制 Chrome 创建上下文的等待时间，页面导航和人工操作单独计时。
+TAKEOVER_LAUNCH_TIMEOUT_MS = 30_000
+
+
+class BrowserLaunchTimeout(TimeoutError):
+    """Chrome 未能创建可供接管的窗口。"""
 
 
 # 接管页导航只等到 commit（收到首个响应），不等 DOMContentLoaded。
@@ -435,10 +444,16 @@ def open_takeover_browser(*, session_key: str, proxy: str = "", display: str = "
             timezone=timezone,
             proxy_pool_limits=pool_limits,
             profile_dir=profile_dir,
+            timeout_ms=TAKEOVER_LAUNCH_TIMEOUT_MS,
         )
     except Exception as exc:
         if relay is not None:
             relay.stop()
+        if isinstance(exc, PlaywrightTimeoutError):
+            raise BrowserLaunchTimeout(
+                f"Google Chrome 启动超时（{TAKEOVER_LAUNCH_TIMEOUT_MS // 1000} 秒）。"
+                "请检查该账号的浏览器资料是否被占用或需要选择用户。"
+            ) from None
         raise RuntimeError(
             f"启动接管浏览器失败（{exc}）。{BROWSER_INSTALL_HINT}，并确认 Xvfb 可用。"
         ) from exc

@@ -1076,6 +1076,7 @@ export default function Accounts({ attach, running, navigate }) {
         404: "账号不存在",
         409: e.body?.detail || "已有接管会话，请先结束",
         422: e.body?.detail || "接管网络启动失败",
+        504: e.body?.detail || "启动接管超时，请稍后重试",
       }[e.status] || (e.status ? `启动接管失败（${e.status}）` : "连接中断，未能确认接管状态");
       toast.error(message, {
         id,

@@ -21,7 +21,7 @@ def test_pool_preferences_preserve_existing_browser_state(tmp_path):
     path = tmp_path / "Local State"
     path.write_text(json.dumps({"os_crypt": {"encrypted_key": "test-only"},
                                 "net": {"unrelated": True}, "profile": {"last_used": "Default"}}))
-    browser._write_proxy_pool_prefs(str(tmp_path), (12, 6))
+    browser._prepare_chrome_profile(tmp_path, (12, 6))
     result = json.loads(path.read_text())
     assert result["os_crypt"] == {"encrypted_key": "test-only"}
     assert result["profile"] == {"last_used": "Default"}
@@ -49,8 +49,56 @@ def test_invalid_browser_state_is_not_overwritten(tmp_path):
     path = tmp_path / "Local State"
     path.write_text('{"unfinished":')
     with pytest.raises(json.JSONDecodeError):
-        browser._write_proxy_pool_prefs(str(tmp_path), (12, 6))
+        browser._prepare_chrome_profile(tmp_path, (12, 6))
     assert path.read_text() == '{"unfinished":'
+
+
+@pytest.mark.parametrize("cache,expected", [
+    ({"Default": {}}, "Default"),
+    ({"Profile 1": {}, "Guest Profile": {}, "System Profile": {}}, "Profile 1"),
+    ({"Default": {}, "Profile 1": {}}, None),
+    ({"Guest Profile": {}, "System Profile": {}}, None),
+    ({"Profile 2": {}}, None),  # 目录不存在
+    ({"Profile 1": {"force_signin_profile_locked": True}}, None),
+    ({"Profile 1": {"is_ephemeral": True}}, None),
+    ({"Default": {"is_omitted": True}}, None),
+    ({"Default": None}, None),
+    ({"../Default": {}}, None),
+    ({"Profile 1/../Default": {}}, None),
+    ([], None),
+])
+def test_single_profile_directory(tmp_path, cache, expected):
+    for directory in ("Default", "Profile 1", "Guest Profile", "System Profile"):
+        (tmp_path / directory).mkdir()
+    state = {"profile": {"info_cache": cache, "last_used": "Guest Profile"}}
+    assert browser._single_profile_directory(tmp_path, state) == expected
+
+
+def test_profile_directory_must_not_link_to_another_account(tmp_path):
+    (tmp_path / "other").mkdir()
+    (tmp_path / "Default").symlink_to(tmp_path / "other", target_is_directory=True)
+    state = {"profile": {"info_cache": {"Default": {}}}}
+    assert browser._single_profile_directory(tmp_path, state) is None
+
+
+@pytest.mark.parametrize("limits", [(12, 6), None])
+def test_persistent_launch_passes_directory_and_timeout(tmp_path, monkeypatch, limits):
+    (tmp_path / "Profile 1").mkdir()
+    profile = {"last_used": "Guest Profile", "info_cache": {"Profile 1": {}}}
+    state = tmp_path / "Local State"
+    state.write_text(json.dumps({"profile": profile}))
+    driver = Mock()
+    monkeypatch.setattr(browser, "sync_playwright", lambda: Mock(start=lambda: driver))
+    session = browser.launch_chromium(
+        headless=False, profile_dir=tmp_path, proxy_pool_limits=limits, timeout_ms=30_000,
+    )
+    try:
+        options = driver.chromium.launch_persistent_context.call_args.kwargs
+        assert options["timeout"] == 30_000
+        assert "--profile-directory=Profile 1" in options["args"]
+        assert json.loads(state.read_text())["profile"] == profile
+    finally:
+        session.close()
 
 
 @pytest.fixture
@@ -89,6 +137,33 @@ def open_local_page(profile, desktop):
     except Exception:
         session.close()
         raise
+
+
+def test_guest_last_used_reopens_only_regular_profile(tmp_path, desktop):
+    first, page = open_local_page(tmp_path, desktop)
+    try:
+        page.evaluate("localStorage.setItem('marker', 'regular-profile')")
+        page.evaluate("document.cookie = 'remember=offline; Max-Age=3600; path=/; Secure'")
+    finally:
+        first.close()
+
+    # 复现删除初始 Default 后又进过访客模式的 Chrome 资料布局。
+    (tmp_path / "Default").rename(tmp_path / "Profile 1")
+    state_path = tmp_path / "Local State"
+    state = json.loads(state_path.read_text())
+    profile = state["profile"]
+    profile["info_cache"] = {"Profile 1": profile["info_cache"]["Default"]}
+    profile.update(last_used="Guest Profile", last_active_profiles=[], picker_shown=True,
+                   profiles_order=["Profile 1"])
+    state_path.write_text(json.dumps(state))
+    second, page = open_local_page(tmp_path, desktop)
+    try:
+        assert page.evaluate("localStorage.getItem('marker')") == "regular-profile"
+        assert "remember=offline" in page.evaluate("document.cookie")
+    finally:
+        second.close()
+    assert json.loads(state_path.read_text())["profile"]["last_used"] == "Profile 1"
+    assert not (tmp_path / "Default").exists()
 
 
 def test_browser_storage_survives_restart_without_crossing_profiles(tmp_path, desktop):
