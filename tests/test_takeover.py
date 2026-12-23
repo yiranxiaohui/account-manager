@@ -67,7 +67,7 @@ def _mgr(**kw):
         wait_display_fn=kw.pop("wait_display_fn", lambda display: None),
         wait_web_fn=kw.pop("wait_web_fn", lambda host, port: None),
         clear_display_fn=kw.pop("clear_display_fn", lambda display: None),
-        initialize_display_fn=kw.pop("initialize_display_fn", lambda display: None),
+        initialize_display_fn=kw.pop("initialize_display_fn", lambda display, *args: None),
         **kw,
     )
 
@@ -112,7 +112,12 @@ def test_start_status_stop_sequence():
                  "--second-screen=false"):
         assert flag in argv
     assert "--enable-clipboard=true" in argv
-    assert "--enable-resize=true" in argv
+    assert "--enable-resize=false" in argv
+    assert "--manual-resolution=true" in argv
+    from account_manager.fingerprint import profile_for
+    screen = profile_for("a@x.com").screen
+    assert argv[argv.index("--manual-width") + 1] == str(screen[0])
+    assert argv[argv.index("--manual-height") + 1] == str(screen[1])
     # Selkies 推的是 :100，运行时 socket 放在会话私有目录。
     assert selkies.env["DISPLAY"] == ":100"
     runtime_dir = selkies.env["XDG_RUNTIME_DIR"]
@@ -146,14 +151,14 @@ def test_start_clears_stale_display_before_xvfb():
     m = _mgr(launcher=RecordingLauncher(),
              clear_display_fn=lambda display: events.append(f"clear:{display}"),
              wait_display_fn=lambda display: events.append(f"wait:{display}"),
-             initialize_display_fn=lambda display: events.append(f"size:{display}"))
+             initialize_display_fn=lambda display, *args: events.append(f"size:{display}"))
     m.start(email="a@x.com", session_key="sk", idle_timeout_s=999)
     m.stop()
     assert events[:5] == ["clear::100", "spawn:Xvfb", "wait::100", "size::100", "spawn:selkies"]
 
 
 def test_display_initialization_failure_never_opens_browser():
-    def fail(display):
+    def fail(display, *args):
         raise RuntimeError("cannot size display")
 
     calls = []
@@ -573,5 +578,33 @@ def test_status_reports_relogin_unsupported_without_relogin_method():
     try:
         assert info["relogin_supported"] is False
         assert m.status()["relogin_supported"] is False
+    finally:
+        m.stop()
+
+
+def test_start_uses_account_device_profile_for_display_selkies_and_browser():
+    from account_manager.fingerprint import profile_for
+
+    seen = {"browser": [], "display": []}
+
+    def launch(**kwargs):
+        seen["browser"].append(kwargs)
+        return FakeBrowser()
+
+    m = _mgr(
+        browser_fn=launch,
+        initialize_display_fn=lambda display, *args: seen["display"].append((display, args)),
+    )
+    email = "alice@example.com"
+    m.start(email=email, session_key="sk", idle_timeout_s=999)
+    try:
+        device = profile_for(email)
+        assert seen["browser"][0]["device"] == device
+        assert seen["display"] == [(":100", (device.screen,))]
+        selkies = m.launcher.spawned[1].argv
+        assert selkies[selkies.index("--manual-width") + 1] == str(device.screen[0])
+        assert selkies[selkies.index("--manual-height") + 1] == str(device.screen[1])
+        assert "--manual-resolution=true" in selkies
+        assert "--enable-resize=false" in selkies
     finally:
         m.stop()

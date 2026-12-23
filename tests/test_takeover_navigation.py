@@ -40,7 +40,7 @@ def takeover(monkeypatch):
         wait_display_fn=lambda display: None,
         wait_web_fn=lambda host, port: None,
         clear_display_fn=lambda display: None,
-        initialize_display_fn=lambda display: None,
+        initialize_display_fn=lambda display, *args: None,
         window_fitter_fn=lambda display: Mock(),
     )
     yield SimpleNamespace(

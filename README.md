@@ -98,9 +98,11 @@ docker compose up -d
 
 - 接管浏览器挂在独立的 Xvfb 虚拟屏（`:100`）上，Selkies 把这块屏编码成 H.264 视频，经与面板
   同一端口的 WebSocket 推给网页；默认 30 帧，可在接管画面左侧的侧边栏里调帧率、画质和编码。
-- **画面分辨率跟随浏览器窗口**：调整窗口或全屏时，虚拟屏会实时调到同样大小，接管浏览器随之铺满，
-  不缩放、不留黑边，鼠标坐标始终准确。首次打开网页前先通过 RandR 将桌面设为 `1280×900`，
-  网页不会因画面尚未连接而读到 `8192×4096` 的初始化尺寸；后续仍可扩大到 Xvfb 的原有上限。
+- **固定桌面分辨率**：接管虚拟屏使用该账号稳定的桌面分辨率（与注册流程一致，按账号在
+  `1920×1080`、`1366×768`、`1536×864`、`1600×900`、`1440×900` 等常见尺寸中分配），
+  不随面板窗口或手机画布尺寸实时变化，避免网页读到的 `screen.*` 变成非标准的任意尺寸。
+  Selkies 把这块固定分辨率的桌面缩放显示到面板窗口中，鼠标和触控坐标仍按流分辨率换算；
+  浏览器窗口铺满该虚拟桌面。
 - **Chrome 资料**按邮箱和网站隔离。手动登录和列表接管共用同一份资料，保留持久 Cookie、
   Local Storage、IndexedDB 等。网站仍可能让登录过期或要求重新验证。
 - **Claude 使用原生 Chrome**：Linux 上 Claude 的接管和手动登录默认直接用 Google Chrome Stable
@@ -138,11 +140,23 @@ docker compose up -d
   「重新自动登录」：系统会在当前接管浏览器里重新提交邮箱、收取并打开新的登录链接，成功后自动
   回写 sessionKey；如果账号确实被封则会明确报错且不会循环重试。原生 Chrome 模式不显示该按钮。
 
-这些设置改善的是浏览器资料的连续性和显示环境的一致性，不保证免于站点风控。Xvfb 上的
-Chrome 走 Mesa 的 llvmpipe ANGLE 后端（`--use-angle=gl --ignore-gpu-blocklist`），WebGL 的
-UNMASKED_RENDERER 是普通无 GPU Linux 桌面的 `ANGLE (Mesa, llvmpipe ...)`，不再是带
-`SwiftShader Device (Subzero)` 的软渲染标志；仍不伪造显卡、Canvas 或硬件信息。出口 IP 信誉、
-地区变化及账号操作行为仍会影响站点判断。
+这些设置改善的是浏览器资料的连续性和显示环境的一致性，不保证免于站点风控。同一账号在注册、
+列表接管和 Codex 查询中使用同一套设备配置；不同账号按邮箱哈希分散到常见的真实桌面组合：
+
+- 屏幕分辨率从常见桌面尺寸中选择，浏览器窗口铺满屏幕并与屏幕尺寸一致，注册和接管保持一致；
+- 逻辑 CPU 数通过 `taskset` 限制 Chrome 进程的 CPU affinity，内存大小由容器内的
+  `sysinfo` 兼容层提供给 Chrome（`navigator.deviceMemory` 为 8 / 16 / 32 GB 之一）；
+- 镜像安装 DejaVu 与 Liberation 字体并移除文泉驿、IPA Gothic、Loma、FreeFont；每个账号的
+  字体配置会按变体隐藏 Liberation 或 DejaVu，使默认字体和 Arial/Helvetica 回退呈现真实
+  Linux 桌面之间的差异（保留 Unifont 作为中文回退和 Noto Color Emoji）；
+- 容器启动 PulseAudio 的 null sink 与虚拟输入源，使 `enumerateDevices()` 返回音频输出/输入
+  设备而不是空列表；浏览器退出后临时字体配置和设备环境文件会清理。
+
+Xvfb 上的 Chrome 走 Mesa 的 llvmpipe ANGLE 后端（`--use-angle=gl --ignore-gpu-blocklist`），
+WebGL 的 UNMASKED_RENDERER 是普通无 GPU Linux 桌面的 `ANGLE (Mesa, llvmpipe ...)`，不再是
+带 `SwiftShader Device (Subzero)` 的软渲染标志；不通过脚本覆写 `navigator`、Canvas 或 WebGL
+API，Canvas 文本渲染仅随上述字体配置自然变化。出口 IP 信誉、地区变化及账号操作行为仍会影响
+站点判断。升级后已运行的浏览器需结束并重新打开，才会使用新的设备指纹。
 
 ### 外部验证（Duo / 学校 SSO）
 
@@ -482,11 +496,14 @@ WebRTC 使用 Chromium 的 `--webrtc-ip-handling-policy=disable_non_proxied_udp`
 本地 STUN 验证注册、手动接管与已有账号资料三种路径，代理不可用时也不得回退到直连 UDP。
 更新后需结束旧接管并重新打开浏览器，已运行的进程不会自动获得新参数。
 
-镜像使用 Unifont 保留中文显示，不安装 Playwright 默认带入的文泉驿字体。
-字体、Linux UA 或 Emoji 样式本身不证明存在 IP 泄漏；第三方检测站的加权分数
-也不是 Claude 的官方风控结论。Xvfb 有头路径的 WebGL 通过 `--use-angle=gl
---ignore-gpu-blocklist` 改用 Mesa llvmpipe 的 ANGLE 后端（见上）；其余不修改 UA、Canvas 或
-Emoji 输出。headless 档位（无 Xvfb）下这两个参数不起作用，仍是 SwiftShader。
+镜像安装 DejaVu 与 Liberation 作为默认拉丁字体，用 Unifont 保留中文显示，并移除
+Playwright 依赖默认带入的文泉驿、IPA Gothic、Loma、FreeFont 等异常回退字体；默认
+`sans-serif` / `serif` / `monospace` 会解析到 DejaVu 或 Liberation，而不是泰文/日文字体。
+root 启动 Chrome 时追加 `--test-type` 关闭 `--no-sandbox` 触发的“不受支持的命令行标志”
+警告条（否则会挤占 56px 视口高度并出现在接管画面里）；`--window-position=0,0` 避免窗口
+左上方出现非自然的 10px 偏移。Xvfb 有头路径的 WebGL 通过 `--use-angle=gl
+--ignore-gpu-blocklist` 使用 Mesa llvmpipe 的 ANGLE 后端；其余不修改 UA 或通过脚本改
+写 Canvas/WebGL API。headless 档位（无 Xvfb）下这两个参数不起作用，仍是 SwiftShader。
 
 headless 档位按平台自动选，不用手动改代码：
 

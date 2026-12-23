@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout
 
 from account_manager.browser import launch_chromium
+from account_manager.fingerprint import profile_for
 from server.browser_network import BrowserNetwork
 from server.codex_quota import CodexError, summary
 
@@ -121,7 +122,10 @@ def read_saved_dashboard(profile_dir, row, config):
         if network.status()["blocked"]:
             raise CodexError("账号绑定的代理已停用或不存在")
         try:
-            session = launch_chromium(headless=True, profile_dir=profile_dir, proxy={"server": proxy})
+            session = launch_chromium(
+                headless=True, profile_dir=profile_dir, proxy={"server": proxy},
+                device=profile_for(row["email"]),
+            )
         except (PlaywrightError, OSError, ValueError):
             raise CodexError("无法打开此账号的 Chrome 资料，请确认浏览器可用后重试") from None
         stack.callback(session.close)

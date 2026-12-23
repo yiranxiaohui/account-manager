@@ -305,3 +305,15 @@ def test_launch_chromium_with_pool_limits_cleans_profile_on_failure(monkeypatch)
         browser.launch_chromium(headless=True, proxy_pool_limits=(6, 6))
     assert seen["stopped"]
     assert not os.path.exists(seen["profile"])
+
+
+def test_browser_session_uses_device_profile_for_display_and_browser(monkeypatch, fake_chromium):
+    from account_manager.fingerprint import DeviceProfile
+
+    monkeypatch.setattr(browser, "pick_headless", lambda: "virtual")
+    device = DeviceProfile(screen=(1366, 768), cores=4, memory_gb=8, font_variant=1)
+    with browser.browser_session(device=device) as b:
+        assert b == "BROWSER"
+    assert fake_chromium["device"] is device
+    assert len(fake_chromium["displays"]) == 1
+    assert fake_chromium["displays"][0].kwargs["size"] == (1366, 768)

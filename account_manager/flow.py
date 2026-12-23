@@ -24,6 +24,7 @@ from account_manager.browser import (
 from typing import TYPE_CHECKING
 
 from account_manager.console import banner, log
+from account_manager.fingerprint import profile_for
 from account_manager.external_auth import detect as detect_external_auth, wait_handoff
 from account_manager.mailbox import prepare_mailbox
 from account_manager.notify import send_async
@@ -155,7 +156,7 @@ def run_browser(
         banner(f"账号已保存：{mailbox.email}")
         return account
 
-    with browser_session(proxy=proxy) as browser:
+    with browser_session(proxy=proxy, device=profile_for(mailbox.email)) as browser:
         context, page = new_page(browser)
         try:
             open_login(page)

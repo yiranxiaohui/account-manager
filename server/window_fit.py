@@ -15,6 +15,7 @@ Chromium 按启动参数 `--window-size=1280,900` 开出窗口后就再没人去
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import dataclass
 
 from account_manager import console
@@ -233,3 +234,29 @@ class WindowFitter:
                 onerror=xerror.CatchError(xerror.BadWindow, xerror.BadMatch),
             )
         conn.sync()
+
+
+def fit_display(display: str, *, timeout: float = 1.5) -> bool:
+    """在启动流程中同步对准一次窗口尺寸；返回是否找到并调整了浏览器窗口。"""
+    from Xlib import display as xdisplay
+    from Xlib import error as xerror
+
+    conn = xdisplay.Display(display)
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            root, windows = WindowFitter._snapshot(conn)
+            plan = plan_fit(root, windows)
+            if plan:
+                for win_id, (width, height) in plan:
+                    conn.create_resource_object("window", win_id).configure(
+                        x=0, y=0, width=width, height=height, border_width=0,
+                        onerror=xerror.CatchError(xerror.BadWindow, xerror.BadMatch),
+                    )
+                conn.sync()
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+    finally:
+        conn.close()

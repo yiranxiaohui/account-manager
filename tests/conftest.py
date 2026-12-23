@@ -64,6 +64,7 @@ class FakeVirtualDisplay:
     instances: list = []
 
     def __init__(self, **kwargs):
+        self.kwargs = kwargs
         self.name = None
         self.stopped = False
         FakeVirtualDisplay.instances.append(self)

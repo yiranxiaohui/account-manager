@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from account_manager import console
+from account_manager.fingerprint import profile_for
 from server.account_identity import (
     ACCOUNT_TYPES as BROWSER_PROVIDERS, PROFILE_DISCARD_MARKER, available_profiles, profile_path,
 )
@@ -52,7 +53,8 @@ def selkies_bin() -> str:
 
 
 def selkies_argv(port: int, *, subfolder: str = "/vnc",
-                 title: str = "Account Manager 接管") -> list[str]:
+                 title: str = "Account Manager 接管",
+                 manual_resolution: tuple[int, int] | None = None) -> list[str]:
     """Selkies 只做「把这块屏推给网页」：
 
     - 只绑 127.0.0.1，路径前缀 /vnc，外层 Nginx + 面板 Cookie 负责鉴权，自身不再要密码；
@@ -64,7 +66,7 @@ def selkies_argv(port: int, *, subfolder: str = "/vnc",
     其余参数仍可用容器环境变量 ``SELKIES_*`` 调整（命令行参数优先）。
     """
     off = "false"
-    return [
+    argv = [
         selkies_bin(),
         "--addr", "127.0.0.1",
         "--port", str(port),
@@ -87,7 +89,7 @@ def selkies_argv(port: int, *, subfolder: str = "/vnc",
         f"--second-screen={off}",
         "--enable-clipboard=true",
         "--clipboard-seamless=true",
-        "--enable-resize=true",
+        "--enable-resize=false" if manual_resolution else "--enable-resize=true",
         "--framerate=30,8-60",
         f"--ui-title={title}",
         f"--ui-show-logo={off}",
@@ -99,6 +101,16 @@ def selkies_argv(port: int, *, subfolder: str = "/vnc",
         f"--ui-sidebar-show-audio-settings={off}",
         f"--ui-sidebar-show-gaming-mode={off}",
     ]
+    if manual_resolution:
+        width, height = manual_resolution
+        # 固定虚拟屏分辨率，避免浏览器 screen.* 变成面板画布的任意尺寸；
+        # 客户端画面由 Selkies 缩放显示，输入坐标仍按流分辨率换算。
+        argv += [
+            "--manual-resolution=true",
+            "--manual-width", str(width),
+            "--manual-height", str(height),
+        ]
+    return argv
 
 
 class TakeoverBusy(Exception):
@@ -312,10 +324,11 @@ class TakeoverManager:
                 # 先起虚拟屏，再让 Selkies 挂上去推流。上次异常退出（如容器重启）
                 # 可能留下 :100 的 socket 文件，先清掉，免得「等屏就绪」被旧文件骗过。
                 report("display")
+                device = profile_for(email or login_email or "")
                 self._clear_display(self.display)
                 self._xvfb = self.launcher.spawn(xvfb_argv(self.display))
                 self._wait_display(self.display)
-                self._initialize_display(self.display)
+                self._initialize_display(self.display, device.screen)
                 # Selkies 的运行时 socket（输入、剪贴板等）放在会话私有的临时目录，
                 # 结束时整个删掉。
                 report("stream")
@@ -323,7 +336,9 @@ class TakeoverManager:
                 env = dict(os.environ)
                 env.update(DISPLAY=self.display, XDG_RUNTIME_DIR=self._runtime_dir)
                 env.pop("WAYLAND_DISPLAY", None)
-                self._selkies = self.launcher.spawn(selkies_argv(self.web_port), env=env)
+                self._selkies = self.launcher.spawn(
+                    selkies_argv(self.web_port, manual_resolution=device.screen), env=env,
+                )
                 self._wait_web("127.0.0.1", self.web_port)
                 # Playwright 的 Sync API 通过线程绑定的 greenlet 驱动事件循环。
                 # FastAPI 的启动、停止请求可能落到不同工作线程，因此浏览器的
@@ -367,6 +382,7 @@ class TakeoverManager:
                     **({"profile_dir": self._profile_dir} if self._profile_dir is not None else {}),
                     **({"on_stage": on_stage} if on_stage else {}),
                     **({"notify": notify} if notify else {}),
+                    device=device,
                 ).result()
                 # 桌面没有窗口管理器：由它把浏览器窗口持续铺满虚拟屏，
                 # 否则固定 1280x900 的窗口在宽屏右侧留黑、在矮视窗底部被裁掉。

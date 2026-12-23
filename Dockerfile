@@ -1,3 +1,11 @@
+# 0) Chrome 内存指纹兼容层（sysinfo/sysconf 拦截，运行镜像里使用）
+FROM python:3.13-slim AS fakesys
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev && \
+    rm -rf /var/lib/apt/lists/*
+COPY deploy/fakemem.c /tmp/fakemem.c
+RUN gcc -shared -fPIC -O2 -o /usr/local/lib/account-manager-fakemem.so /tmp/fakemem.c -ldl && \
+    chmod 0644 /usr/local/lib/account-manager-fakemem.so
+
 # 1) 前端
 FROM oven/bun:1 AS web
 WORKDIR /web
@@ -8,6 +16,7 @@ RUN bun run build
 
 # 2) 运行镜像（含 Python + Xvfb + Google Chrome Stable）
 FROM python:3.13-slim
+COPY --from=fakesys /usr/local/lib/account-manager-fakemem.so /usr/local/lib/account-manager-fakemem.so
 # Chromium 自身的系统依赖由下面的 `playwright install --with-deps` 按官方清单安装；
 # 这里只装 Xvfb（注册/接管的虚拟显示）、字体和面板运行所需的服务。
 # Mesa 软件 GL 显式安装（以前由其他软件包间接带入），保持虚拟屏上浏览器的 GL 环境不变；
@@ -25,7 +34,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libpulse0 \
     libx11-xcb1 \
     fonts-liberation \
+    fonts-dejavu-core \
     fonts-unifont \
+    pulseaudio \
     nginx \
     supervisor \
     openssl \
@@ -73,7 +84,7 @@ RUN uv sync --frozen --no-dev --no-install-project
 # 删除具体字体包，不修改 Canvas / 字体枚举，也不影响 Noto Color Emoji。
 RUN uv run --no-sync playwright install --with-deps chrome && \
     google-chrome --version && \
-    apt-get purge -y fonts-wqy-zenhei && \
+    apt-get purge -y fonts-wqy-zenhei fonts-ipafont-gothic fonts-tlwg-loma-otf fonts-freefont-ttf && \
     fc-cache -f && \
     rm -rf /var/lib/apt/lists/*
 # 使用官方 npm 平台包里的独立客户端，仅供账号页手动查询 Codex。
@@ -105,6 +116,8 @@ COPY deploy/nginx.conf /etc/nginx/nginx.conf
 COPY deploy/supervisord.conf /etc/supervisor/conf.d/account-manager.conf
 COPY deploy/prepare-tls.sh /usr/local/bin/account-manager-prepare-tls
 COPY deploy/entrypoint.sh /usr/local/bin/account-manager-entrypoint
+COPY deploy/pulseaudio.sh /usr/local/bin/account-manager-pulseaudio
+RUN chmod 0755 /usr/local/bin/account-manager-pulseaudio
 # 构建时校验 HTTPS 与明文两种监听配置，镜像里默认留明文那份；
 # 容器启动时入口脚本按 PANEL_TLS 重新生成（默认 HTTPS）。
 RUN TLS_DIR=/tmp/tls-check /usr/local/bin/account-manager-prepare-tls && nginx -t && \

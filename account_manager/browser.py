@@ -7,6 +7,7 @@ import json
 import os
 import random
 import re
+import shlex
 import shutil
 import sys
 import tempfile
@@ -18,6 +19,7 @@ from playwright.sync_api import Page, expect, sync_playwright
 
 from account_manager.console import current_sink, log
 from account_manager.display import VirtualDisplay
+from account_manager.fingerprint import DeviceProfile, fontconfig_xml
 from account_manager.socks_relay import SocksRelay
 
 URL = "https://claude.ai/login"
@@ -322,10 +324,108 @@ def build_proxy_options(
 # Playwright 默认带 --enable-automation，会公开 navigator.webdriver；移除它不保证免于检测。
 CHROMIUM_IGNORE_DEFAULT_ARGS = ["--enable-automation"]
 CHROMIUM_WINDOW = (1280, 900)
+BROWSER_INSTALL_HINT = "请先安装 Google Chrome Stable，或运行 `uv run playwright install chrome`"
+
+# 容器镜像里的两个辅助文件：前者让 Chrome 把设备内存报成配置值（只影响浏览器进程），
+# 后者是 PulseAudio 的本地 socket，提供桌面常见的音频输入/输出设备。
+FAKEMEM_SO_ENV = "ACCOUNT_MANAGER_FAKEMEM_SO"
+DEFAULT_FAKEMEM_SO = "/usr/local/lib/account-manager-fakemem.so"
+PULSE_SERVER_ENV = "ACCOUNT_MANAGER_PULSE_SERVER"
+DEFAULT_PULSE_SOCKET = "/tmp/account-manager-pulse"
 
 
-def chromium_args(*, display: str | None, proxied: bool) -> list[str]:
-    width, height = CHROMIUM_WINDOW
+def running_as_root() -> bool:
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def find_chrome_binary() -> str:
+    """找到 Google Chrome Stable 的可执行文件。"""
+    override = os.environ.get("ACCOUNT_MANAGER_CHROME_BIN", "").strip()
+    candidates = [override] if override else []
+    for name in ("google-chrome", "google-chrome-stable"):
+        path = shutil.which(name)
+        if path:
+            candidates.append(path)
+    candidates += ["/opt/google/chrome/google-chrome", "/opt/google/chrome/chrome"]
+    for candidate in dict.fromkeys(candidates):
+        if candidate and Path(candidate).is_file():
+            return candidate
+    raise RuntimeError(BROWSER_INSTALL_HINT)
+
+
+def available_cpu_list() -> list[int]:
+    if not sys.platform.startswith("linux"):
+        return []
+    try:
+        return sorted(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        return []
+
+
+def cpu_affinity_list(device: DeviceProfile | None) -> str | None:
+    """把浏览器的逻辑 CPU 数限制到设备配置值；返回 taskset 用的 CPU 列表。"""
+    if device is None:
+        return None
+    available = available_cpu_list()
+    if not available:
+        return None
+    count = max(1, min(device.cores, len(available)))
+    return ",".join(str(cpu) for cpu in available[:count])
+
+
+def _pulse_server_value() -> str | None:
+    override = os.environ.get(PULSE_SERVER_ENV, "").strip()
+    if override:
+        return override
+    if sys.platform.startswith("linux") and Path(DEFAULT_PULSE_SOCKET).exists():
+        return f"unix:{DEFAULT_PULSE_SOCKET}"
+    return None
+
+
+def device_env_updates(device: DeviceProfile | None) -> tuple[dict[str, str], str | None]:
+    """为一次浏览器启动准备设备环境变量；返回 (环境变量更新, 临时目录)。
+
+    临时目录保存本次启动的字体配置（以及 Playwright 的 taskset 包装脚本），
+    会话关闭或启动失败后由调用方删除。
+    """
+    updates: dict[str, str] = {}
+    cleanup_dir = None
+    if device is not None:
+        if sys.platform.startswith("linux"):
+            shim = os.environ.get(FAKEMEM_SO_ENV, "").strip() or DEFAULT_FAKEMEM_SO
+            if Path(shim).is_file():
+                previous = os.environ.get("LD_PRELOAD", "").strip()
+                updates["LD_PRELOAD"] = f"{shim}:{previous}" if previous else shim
+                updates["ACCOUNT_MANAGER_FAKE_RAM_GB"] = str(device.memory_gb)
+        cleanup_dir = tempfile.mkdtemp(prefix="account-manager-device-")
+        font_conf = Path(cleanup_dir) / "fonts.conf"
+        font_conf.write_text(fontconfig_xml(device.font_variant), encoding="utf-8")
+        updates["FONTCONFIG_FILE"] = str(font_conf)
+    pulse = _pulse_server_value()
+    if pulse:
+        updates["PULSE_SERVER"] = pulse
+    return updates, cleanup_dir
+
+
+def chrome_taskset_wrapper(directory: Path, chrome_binary: str, cpu_list: str) -> Path | None:
+    """生成只包一层 taskset 的 Chrome 可执行脚本，供 Playwright 启动时使用。"""
+    taskset = shutil.which("taskset")
+    if not taskset or not cpu_list:
+        return None
+    wrapper = Path(directory) / "chrome-wrapper.sh"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        f"exec {shlex.quote(taskset)} -c {shlex.quote(cpu_list)} "
+        f"{shlex.quote(chrome_binary)} \"$@\"\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    return wrapper
+
+
+def chromium_args(*, display: str | None, proxied: bool,
+                  window: tuple[int, int] | None = None) -> list[str]:
+    width, height = window or CHROMIUM_WINDOW
     args = [
         # 去掉 Blink 层的自动化特征（同样会暴露 navigator.webdriver）。
         "--disable-blink-features=AutomationControlled",
@@ -338,10 +438,15 @@ def chromium_args(*, display: str | None, proxied: bool) -> list[str]:
         # 容器默认 /dev/shm 只有 64MB，大页面会让渲染进程崩溃。
         "--disable-dev-shm-usage",
     ]
+    if running_as_root():
+        # root 启动时 Playwright/Chrome 需要 --no-sandbox；Chrome 会在页面上方插入
+        # “不受支持的命令行标志”警告条，既改变视口高度又是明显的容器特征。
+        # --test-type 是 Chrome 提供的关闭该提示的开关，不影响页面可见属性。
+        args.append("--test-type")
     if display:
         # 挂到指定 X 显示：强制 X11 后端并固定缩放，避免开发机上的 Wayland 会话
         # 把窗口开到真实桌面、或按宿主 DPI 缩放屏幕尺寸。
-        args += ["--ozone-platform=x11", "--force-device-scale-factor=1"]
+        args += ["--ozone-platform=x11", "--force-device-scale-factor=1", "--window-position=0,0"]
         # 无 GPU 的容器默认走 SwiftShader 软渲染，WebGL 的 UNMASKED_RENDERER 会报
         # 「ANGLE (Google, Vulkan ... SwiftShader Device (Subzero) ... SwiftShader driver)」，
         # 是容器/无头环境的典型标志。改用镜像里已装的 Mesa llvmpipe ANGLE 后端，
@@ -435,14 +540,17 @@ class ChromiumSession:
     """一个 Playwright + Chromium 实例；close() 负责全部收尾。
 
     Playwright Sync API 绑定创建它的线程，close() 必须在同一线程调用。
-    带 context 时是临时 profile 上的持久化上下文，关闭后删除 profile 目录。
+    带 context 时是临时 profile 上的持久化上下文，关闭后删除 profile 目录；
+    设备字体配置和 taskset 包装脚本的临时目录也在这里清理。
     """
 
-    def __init__(self, playwright, browser, *, context=None, profile_dir: str | None = None):
+    def __init__(self, playwright, browser, *, context=None, profile_dir: str | None = None,
+                 cleanup_dirs=()):
         self._playwright = playwright
         self.browser = browser
         self.context = context
         self._profile_dir = profile_dir
+        self._cleanup_dirs = [Path(d) for d in cleanup_dirs if d]
 
     def close(self) -> None:
         try:
@@ -458,18 +566,22 @@ class ChromiumSession:
             finally:
                 if self._profile_dir:
                     shutil.rmtree(self._profile_dir, ignore_errors=True)
+                for directory in self._cleanup_dirs:
+                    shutil.rmtree(directory, ignore_errors=True)
 
 
 def launch_chromium(*, headless: bool, proxy: dict | None = None,
                     display: str | None = None, timezone: str | None = None,
                     proxy_pool_limits: tuple[int, int] | None = None,
                     profile_dir: str | Path | None = None,
-                    timeout_ms: int | None = None) -> ChromiumSession:
+                    timeout_ms: int | None = None,
+                    device: DeviceProfile | None = None) -> ChromiumSession:
     """启动安装在系统中的正式版 Google Chrome Stable（channel=chrome）。
 
     proxy_pool_limits 为 (普通, WebSocket) 每代理连接上限：Chromium 只从 profile 的
     Local State 读取它，所以此时使用持久化上下文。传入 profile_dir 时保留资料；
     未传时创建临时 profile，关闭或启动失败时清理。
+    device 给出时同时应用账号的设备字体、内存、CPU 和音频环境。
     """
     env = dict(os.environ)
     # Linux 上 Chromium 的界面/Intl 语言取自环境变量，--lang 管不到。
@@ -480,22 +592,44 @@ def launch_chromium(*, headless: bool, proxy: dict | None = None,
     if timezone:
         # 用进程级 TZ 而不是 CDP 时区模拟：与系统时区行为完全一致，不留模拟痕迹。
         env["TZ"] = timezone
+    device_updates, cleanup_dir = device_env_updates(device)
+    env.update(device_updates)
+    cleanup_dirs = [cleanup_dir] if cleanup_dir else []
     playwright = sync_playwright().start()
     temporary_profile = None
     try:
         options: dict = {
             "channel": "chrome",
             "headless": headless,
-            "args": chromium_args(display=display, proxied=proxy is not None),
+            "args": chromium_args(
+                display=display, proxied=proxy is not None,
+                window=device.window_size if device else None,
+            ),
             "ignore_default_args": CHROMIUM_IGNORE_DEFAULT_ARGS,
             "env": env,
         }
+        if device is not None and sys.platform.startswith("linux") and cleanup_dir:
+            cpu_list = cpu_affinity_list(device)
+            if cpu_list:
+                try:
+                    binary = find_chrome_binary()
+                except RuntimeError:
+                    binary = ""
+                wrapper = (chrome_taskset_wrapper(Path(cleanup_dir), binary, cpu_list)
+                           if binary else None)
+                if wrapper is not None:
+                    options.pop("channel", None)
+                    options["executable_path"] = str(wrapper)
         if proxy is not None:
             options["proxy"] = proxy
         if timeout_ms is not None:
             options["timeout"] = timeout_ms
         if proxy_pool_limits is None and profile_dir is None:
-            return ChromiumSession(playwright, playwright.chromium.launch(**options))
+            session = ChromiumSession(
+                playwright, playwright.chromium.launch(**options),
+                cleanup_dirs=cleanup_dirs,
+            )
+            return session
         if profile_dir is None:
             temporary_profile = tempfile.mkdtemp(prefix="account-manager-chromium-")
             profile_dir = temporary_profile
@@ -515,17 +649,17 @@ def launch_chromium(*, headless: bool, proxy: dict | None = None,
         finally:
             if temporary_profile:
                 shutil.rmtree(temporary_profile, ignore_errors=True)
+            for cleanup in cleanup_dirs:
+                shutil.rmtree(cleanup, ignore_errors=True)
         raise
     return ChromiumSession(
         playwright, context.browser, context=context, profile_dir=temporary_profile,
+        cleanup_dirs=cleanup_dirs,
     )
 
 
-BROWSER_INSTALL_HINT = "请先安装 Google Chrome Stable，或运行 `uv run playwright install chrome`"
-
-
 @contextmanager
-def browser_session(proxy: str | None = None):
+def browser_session(proxy: str | None = None, *, device: DeviceProfile | None = None):
     """启动 Chromium 会话，yield Playwright Browser。
 
     headless 档位由 pick_headless() 按平台自动选：Linux 容器走 "virtual"（自管 Xvfb +
@@ -542,13 +676,21 @@ def browser_session(proxy: str | None = None):
     # 页面异常会被误报成启动失败。
     try:
         if headless == "virtual":
-            display = VirtualDisplay().start()
+            display = (VirtualDisplay(size=device.screen) if device
+                       else VirtualDisplay()).start()
         session = launch_chromium(
             headless=headless is True,
             proxy=proxy_options,
             display=display.name if display else None,
             timezone=timezone,
+            device=device,
         )
+        if display is not None and device is not None:
+            # 记住显示号：new_page() 创建第一个网页窗口后再把窗口铺满屏幕。
+            try:
+                setattr(session.browser, "_account_manager_display", display.name)
+            except Exception:  # noqa: BLE001
+                pass
     except Exception as exc:
         if display is not None:
             display.stop()
@@ -580,6 +722,15 @@ def new_page(browser):
     context = new_context(browser)
     page = context.new_page()
     page.set_default_timeout(30_000)
+    display = getattr(browser, "_account_manager_display", None)
+    if display:
+        # 无窗口管理器时首映射窗口可能比屏幕少 1px；创建网页窗口后同步对齐到屏幕，
+        # 让注册和后续接管的 screen.*/outerWidth/outerHeight 完全一致。
+        try:
+            from server.window_fit import fit_display
+            fit_display(display)
+        except Exception as exc:  # noqa: BLE001
+            log(f"注册窗口尺寸对齐失败（{exc}），继续使用当前窗口。")
     return context, page
 
 
