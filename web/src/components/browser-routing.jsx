@@ -64,6 +64,7 @@ export function RoutingSheet({ initial, proxies, onClose, onSaved }) {
         <div className="min-h-0 flex-1 space-y-3 overflow-auto p-4">
           <p className="text-xs text-muted-foreground">
             内置拦截规则优先。域名由上游解析，IP 规则仅匹配直接访问的 IP 地址。
+            localhost 和本机地址默认拦截，授权跳转到这里时会立即显示错误页，回调链接在地址栏中。
           </p>
           {rules.map((rule, i) => (
             <fieldset key={i} disabled={saving} className="min-w-0 space-y-2 rounded-xl border p-3">

@@ -92,8 +92,16 @@ def outbound(url: str, tag: str) -> dict:
     return result
 
 
+# 回环地址交给远端代理会一直没有响应。CLI 授权最后跳到 http://localhost:<端口>/…?code=…，
+# 立即断开后 Chrome 显示错误页，地址栏随即给出完整的回调链接。
+LOOPBACK_RULES = (
+    {"domain": ["domain:localhost"], "outboundTag": "block"},
+    {"ip": ["127.0.0.0/8", "::1/128"], "outboundTag": "block"},
+)
+
+
 def routing_table(routes, pool, default_tag, tag_for):
-    """域名原样交给上游解析。IP 规则只匹配浏览器直接请求的 IP。"""
+    """域名原样交给上游解析。IP 规则只匹配浏览器直接请求的 IP。回环拦截排在自定义规则之后，可被覆盖。"""
     rules = [{"domain": ["domain:" + h for h in TAKEOVER_DENY_HOSTS], "outboundTag": "block"}]
     for row in routes:
         kind, value = row["type"], row["value"]
@@ -106,6 +114,7 @@ def routing_table(routes, pool, default_tag, tag_for):
             if node and node.get("active", True) and node.get("url"):
                 target = tag_for(node["url"])
         rules.append({**match, "outboundTag": target})
+    rules.extend(LOOPBACK_RULES)
     rules.append({"network": "tcp", "outboundTag": default_tag})
     return {"domainStrategy": "AsIs", "rules": rules}
 

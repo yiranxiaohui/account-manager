@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from playwright.sync_api import Error as PlaywrightError
 
 from account_manager.browser import launch_chromium
 from account_manager.socks_relay import _recv_exactly
@@ -50,7 +51,7 @@ def test_config_and_disabled_route(tmp_path):
     cfg = load_config(path)
     assert cfg.takeover_routes == tuple(RULES)
     rules = routing_table(cfg.takeover_routes, {"b": {"active": False}}, "bound", str)["rules"]
-    assert [r["outboundTag"] for r in rules] == ["block", "block", "block", "bound", "bound"]
+    assert [r["outboundTag"] for r in rules] == ["block", "block", "block", "bound", "block", "block", "bound"]
     assert rules[1]["domain"] == ["full:private.example.org"]
     assert rules[2]["domain"] == ["domain:example.org"]
     assert rules[3]["ip"] == ["192.0.2.0/24"]
@@ -225,6 +226,40 @@ def test_real_route_updates_and_held_connection(real_router):
         router.apply(None, [], {})
         with pytest.raises(httpx.HTTPError):
             client.get("http://blocked.test/")
+
+
+def test_loopback_fails_fast_unless_overridden(real_router):
+    router, a, b = real_router
+    router.apply(a, [], {})
+    urls = ("http://localhost:1455/", "http://app.localhost/", "http://127.0.0.1:1455/", "http://[::1]:1455/")
+    with httpx.Client(proxy=router.local_url, timeout=2, trust_env=False) as client:
+        for url in urls:
+            with pytest.raises(httpx.HTTPError) as err:
+                client.get(url)
+            assert not isinstance(err.value, httpx.TimeoutException)
+        assert client.get("http://notlocalhost.test/").text == "A"
+        router.apply(a, [{"type": "full", "value": "localhost", "action": "proxy", "proxy_id": "b"}], {"b": {"url": b}})
+        assert client.get("http://localhost:1455/").text == "B"
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1"])
+def test_real_chrome_shows_oauth_callback_url(real_router, installed_chrome, tmp_path, host):
+    router, a, _ = real_router
+    router.apply(a, [], {})
+    browser = launch_chromium(headless=True, proxy={"server": router.local_url}, profile_dir=tmp_path)
+    try:
+        page = browser.context.pages[0]
+        page.goto("http://auth.test/", timeout=5000)
+        callback = f"http://{host}:1455/auth/callback?code=fake&state=fake"
+        with pytest.raises(PlaywrightError) as err:
+            page.goto(callback, timeout=5000)
+        assert "net::ERR_" in str(err.value)
+        page.wait_for_url("chrome-error://**", wait_until="commit", timeout=5000)
+        cdp = browser.context.new_cdp_session(page)
+        history = cdp.send("Page.getNavigationHistory")
+        assert history["entries"][history["currentIndex"]]["url"] == callback
+    finally:
+        browser.close()
 
 
 def test_real_chrome_keeps_page_and_uses_new_route(real_router, installed_chrome, tmp_path):
